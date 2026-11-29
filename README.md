@@ -1,6 +1,6 @@
 # Money Management
 
-**Phiên bản 1.7.0** — sổ thu chi tiếng Việt (VND). Bản GitHub Pages tự lưu và đồng bộ sổ qua tài khoản Google, dùng Cloud Firestore tại Singapore.
+**Phiên bản 1.7.1** — sổ thu chi tiếng Việt (VND). Bản GitHub Pages tự lưu và đồng bộ sổ qua tài khoản Google, dùng Cloud Firestore tại Singapore.
 
 [Mở ứng dụng trên GitHub Pages](https://thanhlampro1012.github.io/money-management/) · [Hướng dẫn vận hành](docs/OPERATIONS.md) · [Đối chiếu tính năng và ưu tiên](docs/COMPARISON.md)
 

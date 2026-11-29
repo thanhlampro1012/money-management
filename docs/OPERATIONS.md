@@ -1,6 +1,6 @@
 # Vận hành Money Management 1.3.0
 
-**Phiên bản 1.7.0** tự lưu các thay đổi đã xác nhận vào sổ Firebase theo tài khoản Google. Sổ cũ khóa bằng mật khẩu riêng có tùy chọn chuyển đổi trong Cài đặt. [Hướng dẫn đồng bộ](FIREBASE-SETUP.md).
+**Phiên bản 1.7.1** tự lưu các thay đổi đã xác nhận vào sổ Firebase theo tài khoản Google. Sổ cũ khóa bằng mật khẩu riêng có tùy chọn chuyển đổi trong Cài đặt. [Hướng dẫn đồng bộ](FIREBASE-SETUP.md).
 
 
 Dùng cùng tài khoản Google trên điện thoại và máy tính. Khi cần giữ thêm bản sao ngoài tài khoản, bạn có thể xuất file JSON.

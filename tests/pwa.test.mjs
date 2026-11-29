@@ -154,6 +154,17 @@ test('offline navigation and modules load together from the installed app shell'
   assert.deepEqual(h.calls.fetched, []);
 });
 
+test('offline reload of a hash route serves the home document inside the Pages scope', async () => {
+  const h = serviceWorkerHarness({ offline: true });
+  await h.dispatch('install').done;
+  for (const route of ['#transactions', 'index.html#settings']) {
+    const request = { method: 'GET', mode: 'navigate', url: new URL(route, h.scope).href };
+    const response = await h.dispatch('fetch', { request }).response;
+    assert.equal(await response.text(), 'cached:/money-management/index.html');
+  }
+  assert.deepEqual(h.calls.fetched, []);
+});
+
 test('online requests keep a consistent release instead of mixing newly deployed modules', async () => {
   const h = serviceWorkerHarness();
   await h.dispatch('install').done;
