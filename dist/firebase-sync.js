@@ -1,10 +1,17 @@
-/** Optional encrypted, account-scoped Firebase Authentication + Firestore sync.
+/** Account-scoped ledgers and legacy password-encrypted backups.
  * A device can keep its existing Firebase project or use the site default.
- * Server-side CAS, onSnapshot and an encrypted local checkpoint prevent silent
+ * Server-side CAS, onSnapshot and a local revision checkpoint prevent silent
  * cross-device overwrites. Independent offline changes require explicit review.
  */
-import { validateState } from './finance.js';
+import { createEmptyState, validateState } from './finance.js';
 import { deriveCloudKey, encryptCloudState, decryptCloudState } from './cloud.js';
+
+const ACCOUNT_FORMAT = 'money-management-account-v1';
+const CHECKPOINT = 'money-management:account-checkpoint:v1';
+const isAccountRecord = record => record?.envelope?.format === ACCOUNT_FORMAT;
+const encodeLedger = (state, meta, crypto) => meta.mode === 'account'
+  ? { format: ACCOUNT_FORMAT, state: validateState(state) }
+  : encryptCloudState(state, meta.key, meta.salt, crypto);
 
 export const FIREBASE_CONFIG_KEY = 'money-management:firebase-web-config:v1';
 const encoder = new TextEncoder();
@@ -55,12 +62,15 @@ const metaSafe = (meta, uid, projectId) => Boolean(meta && meta.uid === uid && m
 
 export class FirebaseLedgerSync {
   constructor({ vault, readState, applyRemote, canApplyRemote = () => true,
-    storage = globalThis.localStorage, crypto = globalThis.crypto,
+    storage = globalThis.localStorage, bookStorage = storage, crypto = globalThis.crypto,
+    automatic = false, selectBook = () => true, canUpload = () => true,
     makeTransport = async config => (await import('./firebase-transport.js')).createFirebaseTransport(config, {
       onAuthChanged: user => this._authChanged(user), onError: error => this._fail(error),
     }), onChange = () => {}, online = () => globalThis.navigator?.onLine !== false } = {}) {
     this.vault = vault; this.readState = readState; this.applyRemote = applyRemote;
     this.canApplyRemote = canApplyRemote; this.storage = storage; this.crypto = crypto;
+    this.automatic = automatic; this.bookStorage = bookStorage;
+    this.selectBook = selectBook; this.canUpload = canUpload;
     this.makeTransport = makeTransport; this.onChange = onChange; this.online = online;
     this.config = loadFirebaseConfig(storage);
     this.transport = null; this.user = null; this.meta = null; this.remote = null;
@@ -70,7 +80,7 @@ export class FirebaseLedgerSync {
       remoteExists: false, linked: false, dirty: false, conflict: false, revision: 0,
       lastSyncedAt: null, syncing: false, incoming: false };
   }
-  status() { return { ...this.view, configured: Boolean(this.config), siteProject: this.config?.projectId === siteFirebaseConfig.projectId, projectId: this.config?.projectId || '', signedIn: Boolean(this.user), remoteSummary: this.pendingRemote?.state ? {
+  status() { return { ...this.view, accountMode: this.meta?.mode === 'account', configured: Boolean(this.config), siteProject: this.config?.projectId === siteFirebaseConfig.projectId, projectId: this.config?.projectId || '', signedIn: Boolean(this.user), remoteSummary: this.pendingRemote?.state ? {
     transactions: this.pendingRemote.state.transactions.length, accounts: this.pendingRemote.state.accounts.length,
   } : null }; }
   _notify(patch = {}) { Object.assign(this.view, patch); try { this.onChange(this.status()); } catch { /* presentation only */ } return this.status(); }
@@ -139,9 +149,28 @@ export class FirebaseLedgerSync {
     this._unsub?.(); this._unsub = null;
     this.user = user;
     this.remote = null; this.pendingRemote = null;
+    this.meta = null;
+    try {
+      if (!this.selectBook(this.config.projectId, user?.uid || null)) return;
+    } catch (error) {
+      this.user = null;
+      this._fail(error);
+      return;
+    }
     this.meta = user && this.vault?.enabled ? this.vault.getMetadata('firebase') : null;
     if (user && !metaSafe(this.meta, user.uid, this.config.projectId)) this.meta = null;
-    this._notify({ status: user ? 'checking' : 'signed-out', uid: user?.uid || '', email: user?.email || '',
+    if (user && this.automatic) {
+      const raw = this.bookStorage.getItem(CHECKPOINT);
+      if (raw) {
+        let checkpoint;
+        try { checkpoint = JSON.parse(raw); }
+        catch { return this._fail(problem('LOCAL_CHECKPOINT','Không đọc được thông tin đồng bộ trên thiết bị. Sổ hiện tại vẫn được giữ.')); }
+        if (checkpoint?.uid === user.uid && checkpoint.projectId === this.config.projectId &&
+            checkpoint.mode === 'account' && Number.isSafeInteger(checkpoint.revision) &&
+            checkpoint.revision >= 0 && typeof checkpoint.fingerprint === 'string') this.meta = checkpoint;
+      }
+    }
+    this._notify({ dirty: false, syncing: false, status: user ? 'checking' : 'signed-out', uid: user?.uid || '', email: user?.email || '',
       linked: Boolean(this.meta), revision: this.meta?.revision || 0, lastSyncedAt: this.meta?.lastSyncedAt || null,
       remoteExists: false, incoming: false, conflict: false, error: '' });
     if (!user || !this.transport) return;
@@ -169,6 +198,29 @@ export class FirebaseLedgerSync {
     const current = () => sequence === this._incomingSeq && generation === this._generation && this.user?.uid === uid;
     this.remote = remote;
     if (!this.user) return this.status();
+    if (this.automatic && (isAccountRecord(remote) || !remote && !this.meta && !this.vault?.enabled)) {
+      if (this.meta?.mode !== 'account') {
+        // Existing password-protected clients may have edits to review after another device migrates.
+        const baseline = this.meta?.fingerprint || await fingerprint(createEmptyState(), this.crypto);
+        if (!current()) return this.status();
+        this.meta = { mode: 'account', uid, projectId: this.config.projectId, revision: 0, fingerprint: baseline };
+      }
+    }
+    if (this.meta?.mode === 'account' && remote && !isAccountRecord(remote)) {
+      // A legacy encrypted book won a simultaneous first-write. Never overwrite it.
+      this.meta = null;
+      this.bookStorage.removeItem(CHECKPOINT);
+      this._notify({linked:false, dirty:false});
+    }
+    if (!remote && this.meta?.mode === 'account' && this.meta.revision === 0) {
+      this.pendingRemote = null;
+      const hash = await fingerprint(this.readState(), this.crypto);
+      if (!current()) return this.status();
+      const dirty = hash !== this.meta.fingerprint;
+      this._notify({status: dirty ? 'pending' : 'account-ready', linked:true, dirty, conflict:false, error:''});
+      if (dirty && this.canUpload()) await this.localChanged();
+      return this.status();
+    }
     if (!remote) {
       this.pendingRemote = null;
       return this._notify({ status: this.meta ? 'missing-remote' : 'empty-remote', remoteExists: false, incoming: false, error: '' });
@@ -183,10 +235,11 @@ export class FirebaseLedgerSync {
     if (!changed) {
       this.pendingRemote = null;
       if (dirty && !this._busyPush) void this.localChanged();
-      return this._notify({ status: dirty ? 'pending' : 'synced', remoteExists: true,
+      return this._notify({ status: dirty ? 'pending' : 'synced', linked:true, lastSyncedAt:this.meta.lastSyncedAt, remoteExists: true,
         dirty, conflict: false, revision: remote.revision, incoming: false, error: '' });
     }
-    const incoming = await decryptCloudState(remote.envelope, this.meta.key, this.crypto);
+    const incoming = isAccountRecord(remote) ? validateState(remote.envelope.state) :
+      await decryptCloudState(remote.envelope, this.meta.key, this.crypto);
     if (!current()) return this.status();
     // A user may save another transaction while decrypting the remote snapshot.
     // Recompute after the await: never classify that fresh edit as a clean book.
@@ -194,7 +247,12 @@ export class FirebaseLedgerSync {
     if (!current()) return this.status();
     const latestDirty = latestHash !== this.meta.fingerprint;
     this.pendingRemote = { ...remote, state: incoming };
-    if (latestDirty) return this._notify({ status: 'conflict', remoteExists: true,
+    if (latestDirty && this.meta.mode === 'account') {
+      const incomingHash = await fingerprint(incoming, this.crypto);
+      if (!current()) return this.status();
+      if (latestHash === incomingHash) return this.useRemote({automatic:true, expectedRevision:remote.revision});
+    }
+    if (latestDirty) return this._notify({ status: 'conflict', linked:true, remoteExists: true,
       dirty: true, conflict: true, revision: remote.revision, incoming: true,
       error: 'Hai thiết bị đã thay đổi cùng một sổ. Không có dữ liệu nào bị ghi đè; hãy chọn bản muốn giữ.' });
     if (!this.canApplyRemote()) return this._notify({ status: 'incoming', incoming: true, remoteExists: true,
@@ -202,8 +260,10 @@ export class FirebaseLedgerSync {
     return this.useRemote({ automatic: true, expectedRevision: remote.revision });
   }
   async _persistMeta(next) {
-    await this.vault.setMetadata('firebase', next);
-    this.meta = next;
+    if (next.uid !== this.user?.uid || next.projectId !== this.config.projectId) return;
+    if (next.mode === 'account') this.bookStorage.setItem(CHECKPOINT, JSON.stringify(next));
+    else await this.vault.setMetadata('firebase', next);
+    if (next.uid === this.user?.uid) this.meta = next;
   }
   /** Explicit connect on a second device. Never import without owner confirmation. */
   async connectCloud(password) {
@@ -253,7 +313,7 @@ export class FirebaseLedgerSync {
     // Confirm no document, identity or local revision changed during awaits.
     if (generation !== this._generation || uid !== this.user?.uid || this.pendingRemote !== picked
       || (expectedRevision !== null && picked.revision !== expectedRevision)) return this.status();
-    if (automatic && before !== this.meta?.fingerprint) return this._notify({ status: 'conflict',
+    if (automatic && before !== target && before !== this.meta?.fingerprint) return this._notify({ status: 'conflict',
       dirty: true, conflict: true, incoming: true,
       error: 'Sổ trên máy vừa có thay đổi. Đã dừng nhận tự động để tránh ghi đè.' });
     const latest = await fingerprint(this.readState(), this.crypto);
@@ -263,8 +323,10 @@ export class FirebaseLedgerSync {
     this._applying = true;
     try {
       if (before !== target && !(await this.applyRemote(picked.state))) throw problem('LOCAL_SAVE', 'Không ghi được sổ đám mây xuống thiết bị. Bản hiện tại chưa bị thay thế.');
-      const next = { uid: this.user.uid, projectId: this.config.projectId, revision: picked.revision,
-        key: picked.key || this.meta.key, salt: picked.salt || this.meta.salt,
+      if (generation !== this._generation || uid !== this.user?.uid) return this.status();
+      const keys = isAccountRecord(picked) ? {mode:'account'} :
+        {key:picked.key || this.meta.key, salt:picked.salt || this.meta.salt};
+      const next = { uid, projectId: this.config.projectId, revision: picked.revision, ...keys,
         fingerprint: target, lastSyncedAt: new Date().toISOString() };
       await this._persistMeta(next);
       this.remote = { revision: picked.revision, envelope: picked.envelope };
@@ -284,24 +346,28 @@ export class FirebaseLedgerSync {
     }
   }
   async localChanged() {
-    if (!this.meta || !this.user || !this.vault.enabled) return false;
+    if (!this.meta || !this.user || (!this.vault.enabled && this.meta.mode !== 'account')) return false;
+    if (this.pendingRemote) return this.check();
     this._notify({ dirty: true, status: this.online() ? 'pending' : 'offline' });
-    const job = this._queue.catch(() => {}).then(() => this._pushLatest());
+    const generation = this._generation;
+    const job = this._queue.catch(() => {}).then(() => generation === this._generation && this._pushLatest());
     this._queue = job.catch(() => {});
     return job;
   }
   async _pushLatest() {
-    if (!this.user || !this.meta || this.pendingRemote || !this.online()) return false;
+    if (!this.user || !this.meta || this.pendingRemote || !this.online() || !this.canUpload()) return false;
+    const meta = this.meta, generation = this._generation, uid = this.user.uid;
     const local = validateState(this.readState());
     const localHash = await fingerprint(local, this.crypto);
-    if (localHash === this.meta.fingerprint) return this._notify({ dirty: false, status: 'synced' });
+    if (generation !== this._generation || meta !== this.meta || this.pendingRemote) return false;
+    if (localHash === meta.fingerprint) return this._notify({ dirty: false, status: 'synced' });
     this._busyPush = true;
-    const generation = this._generation, uid = this.user.uid;
     let conflict = false;
     this._notify({ syncing: true, status: 'syncing', error: '' });
     try {
-      const encrypted = await encryptCloudState(local, this.meta.key, this.meta.salt, this.crypto);
-      const record = await this.transport.put(uid, this.meta.revision, encrypted);
+      const encrypted = await encodeLedger(local, meta, this.crypto);
+      if (generation !== this._generation || this.pendingRemote) return false;
+      const record = await this.transport.put(uid, meta.revision, encrypted);
       if (generation !== this._generation || this.user?.uid !== uid) return false;
       const next = { ...this.meta, revision: record.revision, fingerprint: localHash, lastSyncedAt: new Date().toISOString() };
       await this._persistMeta(next);
@@ -321,14 +387,32 @@ export class FirebaseLedgerSync {
       if (needsCheck && this.user?.uid === uid && generation === this._generation) void this.check();
     }
   }
+  async enableAccountSync() {
+    if (!this.user || !this.automatic || !this.canUpload() || this.pendingRemote) throw problem('SYNC','Hãy kiểm tra trạng thái sổ trước khi chuyển.');
+    const current = this.meta, uid = this.user.uid, generation = this._generation;
+    if (this.remote && (!current || current.mode === 'account' || current.revision !== this.remote.revision)) throw problem('SYNC','Mở khóa sổ cũ trước khi chuyển.');
+    const local = validateState(this.readState());
+    const mark = await fingerprint(local, this.crypto);
+    if (generation !== this._generation) return;
+    const record = await this.transport.put(uid, current?.revision || 0, {format:ACCOUNT_FORMAT,state:local});
+    if (generation !== this._generation) return;
+    await this._persistMeta({mode:'account', uid, projectId:this.config.projectId, revision:record.revision,
+      fingerprint:mark, lastSyncedAt:new Date().toISOString()});
+    this.pendingRemote = null;
+    await this.check();
+  }
   async keepLocal() {
     if (!this.user || !this.meta || !this.pendingRemote) throw problem('NO_CONFLICT', 'Không có xung đột cần xử lý.');
-    const current = await this.transport.get(this.user.uid);
+    const uid = this.user.uid, generation = this._generation, meta = this.meta;
+    const current = await this.transport.get(uid);
+    if (generation !== this._generation) return this.status();
     if (!current || current.revision !== this.pendingRemote.revision) throw problem('REMOTE_CHANGED', 'Sổ đám mây tiếp tục thay đổi. Hãy kiểm tra lại trước khi ghi đè.');
     const local = validateState(this.readState());
     const fingerprintLocal = await fingerprint(local, this.crypto);
-    const envelope = await encryptCloudState(local, this.meta.key, this.meta.salt, this.crypto);
-    const record = await this.transport.put(this.user.uid, current.revision, envelope);
+    const envelope = await encodeLedger(local, meta, this.crypto);
+    if (generation !== this._generation) return this.status();
+    const record = await this.transport.put(uid, current.revision, envelope);
+    if (generation !== this._generation) return this.status();
     const next = { ...this.meta, revision: record.revision, fingerprint: fingerprintLocal, lastSyncedAt: new Date().toISOString() };
     await this._persistMeta(next);
     this.pendingRemote = null; this.remote = record;

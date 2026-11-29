@@ -214,7 +214,7 @@ export class LocalVault {
 
 /** Encrypt history before it reaches IndexedDB. Preserves the backup repository API. */
 export class EncryptedBackupRepository extends IndexedDBBackupRepository {
-  constructor(vault, indexedDB){super(indexedDB);this.vault=vault;}
+  constructor(vault, indexedDB, scope){super(indexedDB, scope);this.vault=vault;}
   async appendSnapshot(value,limit) {
     const raw=await this.vault.encryptSnapshot(value.raw);
     return super.appendSnapshot({...value,raw},limit);

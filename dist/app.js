@@ -1,5 +1,6 @@
 import { getCategories, createEmptyState, createDemoState, localDate, monthKey, shiftMonth, daysInMonth, isValidDate, formatMoney, formatCompact, validateState, deriveMonthly, accountBalance, allTimeBalance, filterTransactions, createRecurringTransaction, skipRecurringOccurrence, uid } from './finance.js';
 
+import { openDeviceBooks, ACTIVE_BOOK } from './device-books.js';
 import { LedgerStore } from './storage.js';
 import { makeExcel, EXCEL_MIME, excelFilename } from './export.js';
 import { initTheme, getThemePreference, getResolvedTheme, setThemePreference } from './theme.js';
@@ -11,7 +12,10 @@ import { parseVndAmount, formatVndInput } from './input.js';
 import { initPwa, renderPwaSettings } from './pwa.js';
 
 initTheme();
-const vault = new LocalVault();
+let deviceStorage;
+try { deviceStorage = globalThis.localStorage; } catch { /* Read-only mode reports storage failure. */ }
+const books = openDeviceBooks(deviceStorage);
+const vault = new LocalVault({storage:books.storage});
 await unlockVaultBeforeApp(vault);
 const secureStorage = vault.adapter;
 let ledger = new LedgerStore(secureStorage);
@@ -67,7 +71,8 @@ const primaryMissingAtBoot = readPrimaryRaw() === null;
 let state = loadState();
 let backups = null, cloud = null, firebaseSync = null;
 backups = new BackupManager({
-  repository: new EncryptedBackupRepository(vault),
+  repository: new EncryptedBackupRepository(vault, undefined, books.prefix),
+  storage: books.storage,
   encryptExternal: raw => vault.enabled ? vault.encryptExport(raw) : JSON.stringify(JSON.parse(raw),null,2),
   getCurrentRaw: readPrimaryRaw,
   getCurrentState: () => {
@@ -80,9 +85,16 @@ backups = new BackupManager({
 });
 cloud = new GitHubCloudSync({ vault, readState: () => state, onChange: () => { if (cloud) refreshCloudStatus(); } });
 firebaseSync = new FirebaseLedgerSync({
-  vault, readState: () => state,
+  vault, readState: () => state, automatic:true, storage:deviceStorage ?? null, bookStorage:books.storage,
+  canUpload: () => backupsReady && !storageIssue && !backupNeedsRecovery && books.belongsTo(firebaseSync.config.projectId, firebaseSync.user?.uid),
+  selectBook: (project, uid) => {
+    if (books.select(project, uid, vault.getMetadata('firebase'))) return true;
+    document.getElementById('app').inert = true;
+    location.reload();
+    return false;
+  },
   // A remote revision may replace the ledger ONLY when local edits are clean.
-  canApplyRemote: () => backupsReady && !savingLedger && !cloudBusy && !formDirty && !$('.modal') && !backupNeedsRecovery && !storageIssue && (profileDraft === null || profileDraft === state.profile.name) && !$('#firebase-settings')?.contains(document.activeElement),
+  canApplyRemote: () => backupsReady && !savingLedger && !cloudBusy && !formDirty && !$('.modal') && !backupNeedsRecovery && !storageIssue && (profileDraft === null || profileDraft === state.profile.name) && !document.activeElement?.matches('#firebase-settings input, #firebase-settings textarea') && books.belongsTo(firebaseSync.config.projectId, firebaseSync.user?.uid),
   applyRemote: async remote => commit(remote, {replace: true, reason: 'Nhận sổ Firebase', cloudPush: false, firebasePush: false}),
   onChange: () => { if (firebaseSync) refreshFirebaseStatus(); },
 });
@@ -114,6 +126,7 @@ function sanitizeFilters() {
 
 let savingLedger = false;
 async function commit(next, { replace = false, reason = 'Cập nhật sổ', cloudPush = true, firebasePush = true } = {}) {
+  if (deviceStorage && !books.isCurrent()) { location.reload(); return false; }
   if (savingLedger) { toast('Thay đổi trước đang được lưu. Hãy thử lại sau khi hoàn tất.', true); return false; }
   if (!backupsReady) { toast('Đang mở sổ và kiểm tra bản sao. Hãy lưu lại sau một chút.', true); return false; }
   if (backupNeedsRecovery && !replace) { toast('Có lịch sử của sổ trước. Hãy chọn khôi phục hoặc xác nhận dùng sổ trống trong Cài đặt trước khi ghi tiếp.', true); return false; }
@@ -152,6 +165,7 @@ async function commit(next, { replace = false, reason = 'Cập nhật sổ', clo
   }
   savingLedger = false;
   if (JSON.stringify(state) !== previous) {
+    if (firebasePush && firebaseSync?.status().signedIn) void firebaseSync.localChanged().catch(error => toast(error.message, true));
     try {
       if (previousPersistedState) backups.record(previousPersistedState, 'Trước khi thay đổi sổ', {historyOnly:true}).catch(()=>{});
       Promise.resolve(backups.record(state, reason)).catch(() => {
@@ -159,7 +173,6 @@ async function commit(next, { replace = false, reason = 'Cập nhật sổ', clo
         refreshBackupStatus();
       });
       if (cloudPush && cloud?.connection) void cloud.push(state);
-      if (firebasePush && firebaseSync?.status().linked) void firebaseSync.localChanged();
     } catch {
       backupNotice = 'Sổ đã lưu trên trình duyệt. Hãy kiểm tra lại sao lưu tự động trong Cài đặt.';
     }
@@ -405,6 +418,8 @@ function saveStatusMarkup() {
   const s = backups?.getStatus();
   if (storageIssue || backupNeedsRecovery) return `${icon('info')}Kiểm tra dữ liệu`;
   if (!backupsReady) return `${icon('info')}Đang mở sổ`;
+  const f = firebaseSync?.status();
+  if (f?.signedIn) return `${icon(f.status==='synced'?'check':'info')}${esc(firebaseStatusLabel(f.status))}`;
   if (s?.mode === 'file' && ['error','needs-permission'].includes(s.fileState)) return `${icon('info')}Kiểm tra sao lưu`;
   if (s?.mode === 'file' && s.pendingWrites) return `${icon('reset')}Đang ghi file`;
   if (s?.mode === 'file' && s.lastFileWriteAt) return `${icon('check')}Đã sao lưu file`;
@@ -418,7 +433,7 @@ function backupAttentionMarkup() {
   const cloudIssue = cloud?.status()?.remoteChanges ? 'Bản sao trên GitHub đã thay đổi. Đã tạm dừng tự đồng bộ; hãy xem mục Đám mây trong Cài đặt.' : '';
   const issue = firebaseIssue || cloudIssue || backupNotice || s?.historyIssue || (s?.mode === 'file' && ['error','needs-permission'].includes(s.fileState) ? s.fileIssue : '') || s?.downloadIssue;
   if (issue) return `<div class="storage-warning" role="status">${icon('info')}<span>${esc(issue)}</span><a href="#settings">Kiểm tra sao lưu</a></div>`;
-  if (backupsReady && s?.mode === 'off' && state.transactions.length && ui.route !== 'settings') return `<div class="backup-reminder">${icon('shield')}<span>Đã lưu trên trình duyệt. Chọn cách sao lưu file để giữ một bản riêng.</span><a href="#settings">Thiết lập sao lưu</a></div>`;
+  if (!firebaseSync?.status().signedIn && backupsReady && s?.mode === 'off' && state.transactions.length && ui.route !== 'settings') return `<div class="backup-reminder">${icon('shield')}<span>Đã lưu trên trình duyệt. Chọn cách sao lưu file để giữ một bản riêng.</span><a href="#settings">Thiết lập sao lưu</a></div>`;
   return '';
 }
 
@@ -525,11 +540,11 @@ function refreshCloudStatus() {
 /** Firebase Authentication + Firestore: optional, private to the signed-in UID. */
 function firebaseStatusLabel(status) {
   return ({unconfigured:'Chưa thiết lập',ready:'Chưa kết nối',connecting:'Đang kết nối',
-    'signed-out':'Chưa đăng nhập',checking:'Đang kiểm tra bản đám mây',
+    'account-ready':'Đã bật tự động lưu','signed-out':'Chưa đăng nhập',checking:'Đang kiểm tra bản đám mây',
     'empty-remote':'Chưa có sổ trên Firebase','missing-remote':'Thiếu bản đám mây',
     'needs-key':'Cần mật khẩu mã hóa đám mây',incoming:'Cần xác nhận bản đám mây',
-    conflict:'Xung đột hai thiết bị',pending:'Chưa đẩy xong thay đổi',
-    syncing:'Đang đồng bộ',synced:'Đã đồng bộ',offline:'Ngoại tuyến',error:'Có lỗi'})[status] || status;
+    conflict:'Xung đột hai thiết bị',pending:'Đang chờ đồng bộ',
+    syncing:'Đang đồng bộ',synced:'Đã đồng bộ',offline:'Đã lưu trên máy · Chờ có mạng',error:'Có lỗi'})[status] || status;
 }
 function firebaseMarkup() {
   const f = firebaseSync.status();
@@ -537,7 +552,7 @@ function firebaseMarkup() {
   return `<section class="card settings-section" id="firebase-settings">
     <div class="card-header"><h2 class="card-title">Tài khoản và đồng bộ</h2></div>
     <div class="card-body">
-      <p>Dùng cùng tài khoản Google để mở sổ thu chi trên điện thoại và máy tính.</p>
+      <p>Đăng nhập cùng tài khoản Google trên các thiết bị. Mỗi lần lưu thay đổi, ứng dụng sẽ cập nhật sổ của bạn trên Firebase.</p>
       <div class="backup-status"><span>Trạng thái</span><strong id="firebase-live" role="status">${esc(label)}</strong></div>
       ${f.error ? `<p class="field-error" role="alert">${esc(f.error)}</p>` : ''}
       ${f.email ? `<p>Đã đăng nhập bằng <strong>${esc(f.email)}</strong></p>` : ''}
@@ -550,16 +565,19 @@ function firebaseMarkup() {
         <div class="form-group"><label for="firebase-password">Mật khẩu tài khoản</label><input id="firebase-password" class="form-control" type="password" autocomplete="current-password" minlength="6"></div>
         <div class="settings-actions"><button class="btn primary" data-action="firebase-login">Đăng nhập</button><button class="btn secondary" data-action="firebase-register">Tạo tài khoản</button><button class="btn ghost" data-action="firebase-reset-password">Quên mật khẩu?</button></div>
       </details>` : ''}</div>` : ''}
-      ${f.signedIn && !vault.enabled ? '<p>Bật “Mã hóa dữ liệu trên thiết bị” để bắt đầu đồng bộ sổ.</p><button class="btn ghost" data-action="firebase-logout">Đăng xuất</button>' : ''}
-      ${f.signedIn && vault.enabled ? `<div class="settings-actions"><button class="btn secondary" data-action="firebase-check">Kiểm tra cập nhật</button>${f.linked ? '<button class="btn secondary" data-action="firebase-push">Đồng bộ ngay</button><button class="btn ghost" data-action="firebase-disconnect">Ngắt sổ trên thiết bị</button>' : ''}<button class="btn ghost" data-action="firebase-logout">Đăng xuất</button></div>
-      ${!f.linked && ['empty-remote','needs-key'].includes(f.status) ? `<div class="firebase-key-fields"><h3>${f.remoteExists?'Mở sổ đã có trên Firebase':'Tạo bản sổ Firebase đầu tiên'}</h3>
+      ${f.signedIn ? `<div class="settings-actions"><button class="btn secondary" data-action="firebase-check">Kiểm tra cập nhật</button><button class="btn ghost" data-action="firebase-logout">Đăng xuất</button></div>
+      ${f.linked && !f.accountMode ? '<div class="settings-actions"><button class="btn secondary" data-action="firebase-push">Đồng bộ ngay</button><button class="btn ghost" data-action="firebase-disconnect">Ngắt sổ trên thiết bị</button></div>' : ''}
+      ${f.status==='needs-key' && !vault.enabled ? '<p>Sổ này đã được khóa bằng mật khẩu từ trước. Bật mã hóa trên thiết bị rồi nhập mật khẩu sổ cũ để mở lần đầu.</p>' : ''}
+      ${!f.accountMode && vault.enabled && (f.status==='empty-remote' || f.linked && f.status==='synced') ? '<button class="btn secondary" data-action="firebase-account-mode">Chuyển sang tự lưu bằng tài khoản Google</button>' : ''}
+      ${vault.enabled && !f.accountMode && !f.linked && ['empty-remote','needs-key'].includes(f.status) ? `<div class="firebase-key-fields"><h3>${f.remoteExists?'Mở sổ đã có trên Firebase':'Tạo bản sổ Firebase đầu tiên'}</h3>
         <p>Nhập mật khẩu <strong>mã hóa đám mây riêng (ít nhất 12 ký tự)</strong>. Mật khẩu này phải giống nhau khi mở sổ trên thiết bị thứ hai và không thể lấy lại từ Firebase.</p>
         <div class="form-group"><label for="firebase-cloud-password">Mật khẩu giải mã sổ đám mây</label><input type="password" id="firebase-cloud-password" class="form-control" autocomplete="off" minlength="12" placeholder="Không dùng mật khẩu đăng nhập Firebase"></div>
         ${!f.remoteExists ? '<div class="form-group"><label for="firebase-cloud-confirm">Nhập lại mật khẩu mã hóa đám mây</label><input type="password" id="firebase-cloud-confirm" class="form-control" autocomplete="new-password" minlength="12"></div>' : ''}
         <div class="settings-actions"><button class="btn primary" data-action="${f.remoteExists?'firebase-connect-cloud':'firebase-create-cloud'}">${f.remoteExists?'Giải mã và xem bản cloud':'Tạo bản cloud từ sổ này'}</button></div></div>` : ''}
-      ${f.incoming ? `<div class="firebase-conflict" role="status"><strong>${f.conflict?'Hai thiết bị cùng sửa sổ':'Bản đám mây có cập nhật cần nhận'}</strong><p>${f.remoteSummary ? `${f.remoteSummary.transactions} giao dịch · ${f.remoteSummary.accounts} ví trên đám mây.` : ''} Nhận bản đám mây sẽ thay sổ hiện tại, không tự gộp giao dịch. Hãy tải JSON trước.</p><div class="settings-actions"><button class="btn primary" data-action="firebase-use-cloud">Nhận bản Firebase</button>${f.conflict&&f.linked?'<button class="btn danger" data-action="firebase-keep-local">Ghi đè cloud bằng sổ máy này</button>':''}</div></div>` : ''}
-      ${f.linked ? '<p class="helper-text">Khi có mạng, lưu thu chi sẽ tự gửi bản mã hóa lên Firestore. Thiết bị còn lại nhận cập nhật lúc app mở. Nếu cả hai sửa lúc mất mạng, app giữ hai bản và yêu cầu bạn chọn; không âm thầm gộp/ghi đè. Sổ vẫn lưu được khi offline.</p>' : ''}` : ''}
-      <details class="firebase-config"><summary>Cấu hình dự án Firebase</summary>
+      ${f.incoming ? `<div class="firebase-conflict" role="status"><strong>${f.conflict?'Hai thiết bị cùng sửa sổ':'Bản đám mây có cập nhật cần nhận'}</strong><p>${f.remoteSummary ? `${f.remoteSummary.transactions} giao dịch · ${f.remoteSummary.accounts} ví trên đám mây.` : ''} Chọn sổ muốn giữ. Ứng dụng sẽ dùng bản đó để tiếp tục đồng bộ.</p><div class="settings-actions"><button class="btn primary" data-action="firebase-use-cloud">Nhận bản Firebase</button>${f.conflict&&f.linked?'<button class="btn danger" data-action="firebase-keep-local">Ghi đè cloud bằng sổ máy này</button>':''}</div></div>` : ''}
+      ${f.accountMode ? '<p class="helper-text">Mở app trên thiết bị khác và đăng nhập để tiếp tục. Khi mất mạng, thay đổi được giữ trên máy và gửi đi khi kết nối lại.</p>' : ''}` : ''}
+      <details class="firebase-config"><summary>Quyền riêng tư và cấu hình Firebase</summary>
+        <p>Trong chế độ tự lưu, tài khoản Google của bạn được quyền mở sổ. Quản trị viên có quyền truy cập cơ sở dữ liệu Firebase cũng có thể đọc nội dung sổ.</p>
         ${f.configured ? `<p>Dự án đang dùng <code>${esc(f.projectId)}</code></p>` : ''}
         <label for="firebase-web-config">Cấu hình Web App (JSON)</label>
         <textarea id="firebase-web-config" class="form-control" rows="4" autocomplete="off" spellcheck="false"></textarea>
@@ -571,6 +589,7 @@ function firebaseMarkup() {
 function refreshFirebaseStatus() {
   const panel = $('#firebase-settings');
   const f = firebaseSync.status();
+  const badge = $('#backup-save-status'); if (badge) badge.innerHTML = saveStatusMarkup();
   const editing = panel?.contains(document.activeElement) && document.activeElement.matches('input, textarea');
   if (panel && !editing) panel.outerHTML = firebaseMarkup();
   else {
@@ -596,7 +615,10 @@ async function firebaseAction(work, message='') {
     toast(message || error.message || 'Không thể kết nối Firebase.',true);
     render();
   }
-  finally {cloudBusy=false;}
+  finally {
+    cloudBusy=false;
+    if (firebaseSync.status().accountMode && firebaseSync.status().incoming && !firebaseSync.status().conflict) void firebaseSync.check();
+  }
 }
 function firebaseConfigure() {
   const config = $('#firebase-web-config')?.value || '';
@@ -624,7 +646,7 @@ function firebaseCloudAction(create=false) {
 function firebaseUseCloud() {
   const remote = firebaseSync.status().remoteSummary;
   if (!remote) {toast('Chưa giải mã được bản Firebase cần nhận.',true);return;}
-  confirmModal('Nhận sổ Firebase về máy?', `<p>Đám mây hiện có <strong>${remote.transactions} giao dịch</strong>, <strong>${remote.accounts} ví</strong>.</p><p><strong>Thao tác sẽ thay toàn bộ sổ trên máy này.</strong> Hãy tải JSON của sổ hiện tại trước để giữ mọi chỉnh sửa chưa đồng bộ.</p>`, async()=>{
+  confirmModal('Nhận sổ Firebase về máy?', `<p>Đám mây hiện có <strong>${remote.transactions} giao dịch</strong>, <strong>${remote.accounts} ví</strong>.</p><p><strong>Thao tác sẽ thay toàn bộ sổ trên máy này.</strong> Các chỉnh sửa chỉ có trên máy này sẽ được thay bằng bản bạn chọn.</p>`, async()=>{
     closeModal(true);
     try { await firebaseSync.useRemote();resetFilters();render();toast('Đã nhận và lưu sổ từ Firebase.'); }
     catch(error){toast(error.message,true);}
@@ -632,7 +654,7 @@ function firebaseUseCloud() {
 }
 function firebaseKeepLocal() {
   if(!firebaseSync.status().conflict)return;
-  confirmModal('Ghi đè bản Firebase?', '<p>Thiết bị khác có các giao dịch khác với sổ này. <strong>Ghi đè sẽ thay toàn bộ bản đám mây bằng sổ trên máy hiện tại.</strong> Các thay đổi từ thiết bị kia sẽ không được gộp vào. Chỉ làm nếu bạn đã tải JSON của cả hai sổ.</p>',async()=>{
+  confirmModal('Ghi đè bản Firebase?', '<p>Thiết bị khác có các giao dịch khác với sổ này. <strong>Ghi đè sẽ thay toàn bộ bản đám mây bằng sổ trên máy hiện tại.</strong> Các thay đổi từ thiết bị kia sẽ không được gộp vào.</p>',async()=>{
     closeModal(true);
     try {await firebaseSync.keepLocal();render();toast('Đã chủ động thay bản đám mây bằng sổ trên máy này.');}
     catch(error){toast(error.message,true);}
@@ -642,7 +664,7 @@ async function enableVault() {
   if (cloudBusy || savingLedger || !backupsReady || backupNeedsRecovery || storageIssue) { toast('Hãy hoàn tất lưu và khôi phục sổ trước khi bật mã hóa.',true);return; }
   const password=$('#vault-new-password')?.value || '', confirm=$('#vault-confirm-password')?.value || '';
   if (password.length<12 || password!==confirm) {toast('Mật khẩu phải có ít nhất 12 ký tự và hai lần nhập phải trùng nhau.',true);return;}
-  if (!window.confirm('Mã hóa sổ đang sử dụng? Nếu quên mật khẩu, bạn sẽ không thể mở lại sổ. Hãy lưu bản sao JSON trước khi tiếp tục.')) return;
+  if (!window.confirm('Mã hóa sổ đang sử dụng? Nếu quên mật khẩu, bạn sẽ không thể mở lại bản mã hóa trên máy này. Hãy lưu bản sao JSON trước khi tiếp tục.')) return;
   cloudBusy=true;
   try {
     await backups.flush();
@@ -715,7 +737,7 @@ function renderSettings() {
     <section class="card settings-section"><div class="card-header"><h2 class="card-title">Thông tin cá nhân</h2></div><form id="profile-form" class="card-body"><div class="form-group"><label for="profile-name">Tên hiển thị</label><input id="profile-name" class="form-control" name="name" value="${esc(profileDraft ?? state.profile.name)}" required maxlength="60"></div><div class="form-group"><label for="currency">Đơn vị tiền tệ</label><input id="currency" class="form-control" value="Việt Nam đồng (VND)" disabled></div><button class="btn primary" type="submit">Lưu thay đổi</button><button class="btn ghost" type="button" data-action="discard-profile-draft">Hủy sửa tên</button></form></section>
     <section class="card settings-section"><div class="card-header"><h2 class="card-title">Sao lưu & khôi phục</h2></div><div class="card-body"><p>Sổ được lưu trên trình duyệt này. Tải bản sao JSON để giữ dữ liệu khi đổi thiết bị, đổi địa chỉ website hoặc xóa dữ liệu duyệt web.</p><div class="backup-status"><span>Lần xuất gần nhất</span><strong>${timestampLabel(lastBackup)}</strong></div><div class="settings-actions"><button class="btn secondary" data-action="backup">${icon('download')}${corruptRaw!==null?'Tải dữ liệu gốc bị lỗi':'Tải bản sao JSON'}</button><button class="btn secondary" data-action="share-backup">${icon('upload')}Lưu / chia sẻ bản sao</button><button class="btn secondary" data-action="import">${icon('upload')}Nhập bản sao JSON</button></div><input id="import-file" type="file" accept=".json,application/json" hidden><p class="helper-text">Nhập bản sao sẽ thay thế sổ hiện tại sau khi xác nhận. Hỗ trợ cả bản sao từ phiên bản cũ.</p>${corruptRaw!==null?`<p class="helper-text">Sổ đang hiển thị có ${state.transactions.length} giao dịch. JSON của sổ này không chứa dữ liệu gốc bị lỗi.</p><button class="btn secondary" data-action="backup-visible">Tải sổ đang hiển thị (JSON)</button>`:''}</div></section>
     <section class="card settings-section"><div class="card-header"><h2 class="card-title">Bản phục hồi trên thiết bị</h2></div><div class="card-body"><p>App giữ một trạng thái hợp lệ trước lần lưu gần nhất, để khôi phục khi sửa hoặc xóa nhầm.</p>${recovery?`<div class="backup-status"><span>${timestampLabel(recovery.savedAt)}</span><strong>${recovery.state.transactions.length} giao dịch · ${recovery.state.accounts.length} ví</strong></div><div class="settings-actions"><button class="btn secondary" data-action="download-recovery">${icon('download')}Tải bản phục hồi</button><button class="btn secondary" data-action="restore-recovery">Khôi phục trạng thái này</button></div>`:'<p class="helper-text">Chưa có bản phục hồi. App sẽ tạo bản này khi bạn lưu thay đổi.</p>'}<p class="helper-text">Bản này nằm cùng trình duyệt với sổ, nên không thay thế bản sao JSON bạn tải về.</p></div></section>
-    <section class="card settings-section"><div class="card-header"><h2 class="card-title">Quản lý sổ</h2></div><div class="card-body"><div class="settings-counts"><div><strong>${state.transactions.length}</strong><span>Giao dịch</span></div><div><strong>${state.accounts.length}</strong><span>Ví</span></div><div><strong>${state.goals.length}</strong><span>Mục tiêu</span></div></div><p class="helper-text">${state.demo?'Sổ đang chứa dữ liệu mẫu.':'Sổ cá nhân.'} ${vault.enabled?'Sổ đang mã hóa tại chỗ.':'Sổ chưa mã hóa.'} Đồng bộ Firebase hoặc GitHub Gist là tùy chọn và cần thiết lập riêng; app không kết nối ngân hàng.</p><div class="settings-actions"><button class="btn danger" data-action="start-fresh">Xóa dữ liệu, tạo sổ mới</button><button class="btn ghost" data-action="load-demo">Nạp dữ liệu mẫu</button></div><p class="helper-text">Money Management · Phiên bản 1.6.0</p></div></section>
+    <section class="card settings-section"><div class="card-header"><h2 class="card-title">Quản lý sổ</h2></div><div class="card-body"><div class="settings-counts"><div><strong>${state.transactions.length}</strong><span>Giao dịch</span></div><div><strong>${state.accounts.length}</strong><span>Ví</span></div><div><strong>${state.goals.length}</strong><span>Mục tiêu</span></div></div><p class="helper-text">${state.demo?'Sổ đang chứa dữ liệu mẫu.':'Sổ cá nhân.'} ${vault.enabled?'Sổ đang mã hóa tại chỗ.':'Sổ chưa mã hóa.'} Đăng nhập Google để tự lưu thay đổi giữa các thiết bị.</p><div class="settings-actions"><button class="btn danger" data-action="start-fresh">Xóa dữ liệu, tạo sổ mới</button><button class="btn ghost" data-action="load-demo">Nạp dữ liệu mẫu</button></div><p class="helper-text">Money Management · Phiên bản 1.7.0</p></div></section>
   </div>`;
 }
 
@@ -734,6 +756,7 @@ function closeModal(force = false) {
   dialogRevision++;
   $('#modal-root').innerHTML=''; $('#app').inert=false;document.body.style.overflow=''; modalAction=null;formDirty=false;
   if (pendingStorageRefresh) applyStorageRefresh(true);
+  if (firebaseSync?.status().accountMode && firebaseSync.status().incoming && !firebaseSync.status().conflict) void firebaseSync.check();
   if(lastFocus?.isConnected) lastFocus.focus(); else $('.page-title')?.focus();
 }
 function formFooter(save='Lưu thay đổi') { return `<p id="modal-error" class="field-error" role="alert"></p><div class="modal-footer"><button type="button" class="btn secondary" data-action="close-modal">Hủy</button><button class="btn primary" type="submit">${save}</button></div>`; }
@@ -895,6 +918,9 @@ function handleAction(event) {
   const actions={
     'enable-vault':enableVault,'backup-encrypted':downloadEncryptedBackup,'lock-vault':()=>location.reload(),
     'cloud-connect':cloudConnect,'cloud-check':()=>cloud.check().then(()=>toast(cloud.status().remoteChanges?'Có thay đổi trên đám mây. Hãy xem và chọn bản cần giữ.':'Đám mây không có thay đổi mới.')),'cloud-pull':cloudPull,'cloud-push':cloudPush,'cloud-disconnect':cloudDisconnect,
+    'firebase-account-mode':()=> {
+      if (window.confirm('Cho phép lưu sổ riêng trong tài khoản Firebase? Các thiết bị đăng nhập cùng tài khoản sẽ mở được sổ mà không cần mật khẩu đám mây cũ.')) void firebaseAction(()=>firebaseSync.enableAccountSync(),'Đã bật tự lưu theo tài khoản.');
+    },
     'firebase-configure':firebaseConfigure,
     'firebase-google':()=>firebaseAction(()=>firebaseSync.signInGoogle(),'Đã đăng nhập bằng Google.'),
     'firebase-retry':()=>firebaseAction(()=>firebaseSync.start()),
@@ -1067,7 +1093,8 @@ document.addEventListener('keydown',event=>{
 });
 window.addEventListener('hashchange',()=>{ui.menu=false;ui.page=1;render();window.scrollTo({top:0,behavior:'instant'});});
 window.addEventListener('storage',async event=>{
-  if(event.key!==(vault.enabled?VAULT_KEY:KEY) && event.key!==null)return;
+  if (event.key===ACTIVE_BOOK && !books.isCurrent()) { location.reload(); return; }
+  if(event.key!==books.key(vault.enabled?VAULT_KEY:KEY) && event.key!==null)return;
   if($('.modal')) {pendingStorageRefresh=true;toast('Sổ vừa thay đổi ở tab khác. App sẽ cập nhật khi đóng hộp thoại và kiểm tra xung đột trước khi lưu.',true);return;}
   try { await applyStorageRefresh(true); } catch(error) {storageIssue=error.message;render();toast(error.message,true);}
 });
@@ -1081,9 +1108,15 @@ mobileNavigation.addEventListener('change',()=>{
 window.addEventListener('beforeunload',event=>{if(!updateInProgress&&(savingLedger||formDirty||(profileDraft!==null&&profileDraft!==state.profile.name)||(backups.getStatus().mode==='file'&&backups.getStatus().pendingWrites))){event.preventDefault();event.returnValue='';}});
 document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')backups.flush().catch(()=>{});});
 window.addEventListener('pagehide',()=>{backups.flush().catch(()=>{});});
+window.addEventListener('offline',()=>{ if(firebaseSync?.status().signedIn) void firebaseSync.check(); });
 window.addEventListener('online',()=>{ if(cloud?.connection)void cloud.check(); if(firebaseSync?.status().configured){if(firebaseSync.status().signedIn)void firebaseSync.resume();else void firebaseSync.start();} });
+window.setInterval(()=>{
+  const f = firebaseSync?.status();
+  if (document.visibilityState==='visible' && navigator.onLine && f?.signedIn &&
+      (f.status==='offline' || (f.status==='error' && f.dirty))) void firebaseSync.check();
+}, 30000);
 window.setInterval(()=>{ if(document.visibilityState==='visible'&&navigator.onLine&&cloud?.connection)void cloud.check(); },180000);
-window.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible'&&navigator.onLine&&firebaseSync?.status().signedIn)void firebaseSync.check(); });
+document.addEventListener('visibilitychange',()=>{ if(document.visibilityState==='visible'&&navigator.onLine&&firebaseSync?.status().signedIn)void firebaseSync.check(); });
 window.addEventListener('money-management:themechange',()=>{
   const selector=$('#theme-preference');if(selector)selector.value=getThemePreference();
   const toggle=$('.theme-toggle');if(toggle){const label=getResolvedTheme()==='dark'?'Bật chế độ sáng':'Bật chế độ tối';toggle.setAttribute('aria-label',label);toggle.setAttribute('title',label);toggle.innerHTML=icon(getResolvedTheme()==='dark'?'sun':'moon');}
@@ -1095,9 +1128,10 @@ backups.init().then(async()=>{
   // Opening a blank or damaged primary must never overwrite the last good file.
   if(!primaryMissingAtBoot&&!storageIssue&&!backupNeedsRecovery)await backups.syncFile(state);
   if(cloud?.connection && navigator.onLine!==false)void cloud.check();
-  if(firebaseSync.status().configured && navigator.onLine!==false)void firebaseSync.start();
 }).catch(()=>{
   backupsReady=true;backupNotice='Sổ có thể tiếp tục lưu trên trình duyệt. Chưa mở được sao lưu tự động; hãy tải một bản JSON trong Cài đặt.';refreshBackupStatus();
+}).finally(()=>{
+  if (firebaseSync.status().configured && navigator.onLine!==false) void firebaseSync.start();
 });
 initPwa({beforeUpdate:async()=>{
   if (savingLedger || cloudBusy) {

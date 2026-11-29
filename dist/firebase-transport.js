@@ -1,6 +1,6 @@
 /** Firebase Web modular SDK transport. Imported only after a user configures Firebase.
  * The public web configuration is NOT a service-account key or an auth secret.
- * All private data is encrypted by firebase-sync.js before it reaches Firestore.
+ * Firestore rules restrict account books and legacy encrypted books to their owner.
  */
 const SDK = 'https://www.gstatic.com/firebasejs/13.4.0';
 let modulesPromise;
@@ -21,6 +21,7 @@ export async function createFirebaseTransport(config, { onAuthChanged = () => {}
   const app = appApi.getApps().find(item => item.name === name) || appApi.initializeApp(config, name);
   const auth = authApi.getAuth(app);
   await authApi.setPersistence(auth, authApi.browserLocalPersistence);
+  await auth.authStateReady();
   const google = new authApi.GoogleAuthProvider();
   google.setCustomParameters({ prompt: 'select_account' });
   auth.languageCode = 'vi';
@@ -36,7 +37,7 @@ export async function createFirebaseTransport(config, { onAuthChanged = () => {}
     }
     let envelope;
     try { envelope = JSON.parse(value.envelope); }
-    catch { throw failure('REMOTE_INVALID', 'Không đọc được bản mã hóa trên Firestore.'); }
+    catch { throw failure('REMOTE_INVALID', 'Không đọc được sổ trên Firestore.'); }
     return { revision: value.revision, envelope };
   };
   unsubAuth = authApi.onAuthStateChanged(auth, user => onAuthChanged(user ? { uid: user.uid, email: user.email || '' } : null), onError);
@@ -57,7 +58,7 @@ export async function createFirebaseTransport(config, { onAuthChanged = () => {}
     /** Transaction enforces revision compare-and-swap on the server. */
     async put(uid, expectedRevision, envelope) {
       const serialized = JSON.stringify(envelope);
-      if (serialized.length > 780_000) throw failure('TOO_LARGE', 'Sổ mã hóa quá lớn cho một tài liệu Firestore. Hãy xuất JSON và chia sổ.');
+      if (serialized.length > 780_000) throw failure('TOO_LARGE', 'Sổ quá lớn cho một tài liệu Firestore. Hãy xuất JSON và chia sổ.');
       const target = docFor(uid);
       return dbApi.runTransaction(db, async transaction => {
         const snapshot = await transaction.get(target);

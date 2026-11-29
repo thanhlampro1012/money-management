@@ -59,7 +59,8 @@ function defaultDownload(content, name) {
 
 /** The journal and file handle remain device-local. Neither is a cloud backup. */
 export class IndexedDBBackupRepository {
-  constructor(indexedDB = safeGlobal('indexedDB')) {
+  constructor(indexedDB = safeGlobal('indexedDB'), scope = '') {
+    this.databaseName = scope + DATABASE;
     this.indexedDB = indexedDB;
     this.opening = null;
   }
@@ -77,7 +78,7 @@ export class IndexedDBBackupRepository {
         reject(error);
       };
       const timer = setTimeout(() => fail(failure('HISTORY_BLOCKED', 'Không mở được lịch sử phục hồi. Hãy đóng các tab cũ của ứng dụng rồi thử lại.')), 5_000);
-      try { request = this.indexedDB.open(DATABASE, 1); } catch (error) { fail(error); return; }
+      try { request = this.indexedDB.open(this.databaseName, 1); } catch (error) { fail(error); return; }
       request.onupgradeneeded = () => {
         const db = request.result;
         if (!db.objectStoreNames.contains('snapshots')) {

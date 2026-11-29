@@ -1,16 +1,16 @@
 # Money Management
 
-**Phiên bản 1.6.0** — sổ thu chi cá nhân bằng tiếng Việt (VND), hỗ trợ giao diện di động/PWA, Excel, sao lưu, khóa sổ AES-256-GCM và tùy chọn đăng nhập + đồng bộ mã hóa giữa các thiết bị bằng Firebase Authentication và Cloud Firestore. Bản GitHub Pages dùng Google Sign-In và Cloud Firestore tại Singapore.
+**Phiên bản 1.7.0** — sổ thu chi tiếng Việt (VND). Bản GitHub Pages tự lưu và đồng bộ sổ qua tài khoản Google, dùng Cloud Firestore tại Singapore.
 
 [Mở ứng dụng trên GitHub Pages](https://thanhlampro1012.github.io/money-management/) · [Hướng dẫn vận hành](docs/OPERATIONS.md) · [Đối chiếu tính năng và ưu tiên](docs/COMPARISON.md)
 
-Trong **Cài đặt & dữ liệu → Tài khoản và đồng bộ**, chọn **Đăng nhập bằng Google**. Trên máy giữ sổ gốc, bật mã hóa và tạo bản đồng bộ đầu tiên. Trên máy thứ hai, dùng cùng tài khoản Google và mật khẩu mã hóa để mở sổ. Quyền Owner của dự án được quản lý trong Firebase Console.
+Trong **Cài đặt & dữ liệu**, chọn **Đăng nhập bằng Google**. Sau khi thêm, sửa hoặc xóa, trạng thái **Đã đồng bộ** cho biết Firestore đã nhận sổ. Mở ứng dụng bằng cùng tài khoản trên thiết bị khác để tiếp tục. Sổ cũ có mật khẩu riêng có thể giữ cách bảo vệ cũ hoặc chọn chuyển sang tự lưu theo tài khoản.
 
 [Thiết lập Firebase và Firestore](docs/FIREBASE-SETUP.md) · [Quy tắc truy cập sổ](firestore.rules)
 
 ## Phạm vi sử dụng
 
-Mặc định, Money Management là **sổ cá nhân lưu tại trình duyệt**, dùng `localStorage` và IndexedDB; dữ liệu không tự chuyển sang một thiết bị khác. Người dùng có thể bật khóa sổ, đăng nhập bằng Google, rồi xác nhận đưa bản sổ **đã mã hóa** lên Cloud Firestore để đồng bộ với thiết bị khác. Không dùng GitHub repo làm kho dữ liệu và không kết nối ngân hàng. Firebase cần cấu hình, Security Rules và kết nối mạng; ngoại tuyến vẫn ghi vào máy. Chức năng chuyển giữa ví chỉ ghi nhận việc chuyển tiền đã thực hiện, không gọi API chuyển tiền.
+Khi dùng ngoại tuyến, thay đổi được lưu ở trình duyệt. Khi mở app có mạng, bản đang chờ được gửi lên Firebase. Firestore giới hạn quyền đọc và ghi sổ theo tài khoản. Sổ dùng chế độ tài khoản được lưu dưới dạng dữ liệu có thể đọc bởi quản trị viên dự án có quyền truy cập Firestore. Sổ cũ dùng mật khẩu mã hóa riêng tiếp tục dùng AES-GCM cho đến khi chủ sổ chủ động chuyển đổi. File JSON và Excel là tùy chọn xuất dữ liệu.
 
 
 ## Tính năng

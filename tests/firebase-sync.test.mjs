@@ -312,3 +312,104 @@ test('cancelled Google sign-in leaves the device ledger and connection untouched
   assert.equal(server.docs.size, 0);
   assert.deepEqual(device.getLedger(), ledger);
 });
+
+function automaticDevice(server, options = {}) {
+  const device = makeDevice(server, options);
+  device.sync.automatic = true;
+  device.vault.enabled = false;
+  return device;
+}
+
+test('Google account opens without passwords or downloads and both devices save automatically', async () => {
+  const server = new Server(), a = automaticDevice(server);
+  withTransaction(a, 25000, 'e1');
+  await a.sync.start();
+  assert.equal(server.docs.get('same-user').revision, 1);
+  const b = automaticDevice(server);
+  await b.sync.start();
+  assert.deepEqual(b.getLedger(), a.getLedger());
+  withTransaction(b, 12000, 'e2');
+  await b.sync.localChanged(); await wait();
+  assert.deepEqual(a.getLedger(), b.getLedger());
+  assert.equal(a.sync.status().status,'synced');
+});
+
+test('empty sign-in never seeds an empty cloud and conflicting first connections keep both books', async () => {
+  const server = new Server(), a = automaticDevice(server), b = automaticDevice(server);
+  await a.sync.start(); assert.equal(server.docs.size, 0);
+  withTransaction(a, 27, 'on-a'); await a.sync.localChanged();
+  withTransaction(b, 53, 'on-b'); await b.sync.start();
+  assert.equal(b.sync.status().conflict,true);
+  assert.equal(b.getLedger().transactions[0].id,'on-b');
+  assert.equal(server.docs.get('same-user').envelope.state.transactions[0].id,'on-a');
+  await b.sync.keepLocal(); await wait();
+  assert.equal(a.getLedger().transactions[0].id,'on-b');
+});
+
+test('offline edits catch up after a reload through the durable account checkpoint', async () => {
+  const server = new Server(), a = automaticDevice(server);
+  withTransaction(a, 400, 'first'); await a.sync.start();
+  a.online(false); withTransaction(a, 700, 'queued'); await a.sync.localChanged();
+  assert.equal(server.docs.get('same-user').revision,1);
+  const reloaded = automaticDevice(server, {initial:a.getLedger()});
+  reloaded.sync.bookStorage=a.storage;
+  await reloaded.sync.start(); await reloaded.sync.flush(); await wait();
+  assert.equal(server.docs.get('same-user').revision,2);
+  assert.deepEqual(server.docs.get('same-user').envelope.state.transactions.map(t=>t.id),['first','queued']);
+});
+
+test('legacy protection stays in place until migration is explicitly selected', async () => {
+  const server = new Server(), old = makeDevice(server);
+  withTransaction(old, 300, 'protected'); await old.sync.start();
+  await old.sync.createCloud('example ledger password');
+  const b = automaticDevice(server); await b.sync.start();
+  assert.equal(b.sync.status().status, 'needs-key');
+  const before=clone(server.docs.get('same-user'));
+  await assert.rejects(()=>b.sync.enableAccountSync());
+  assert.deepEqual(server.docs.get('same-user'),before);
+  old.sync.automatic=true;
+  await old.sync.enableAccountSync(); await wait();
+  assert.deepEqual(b.getLedger(),old.getLedger());
+  assert.equal(old.sync.status().accountMode,true);
+});
+
+test('device books isolate local records, vault settings and backup scopes across sign-outs and users', async () => {
+  const {openDeviceBooks}=await import('../dist/device-books.js');
+  const storage=new MemStorage();
+  const first=openDeviceBooks(storage);
+  first.storage.setItem('vi-minh:v1','old ledger');
+  assert.equal(first.select('project','A'),true);
+  assert.equal(first.select('project',null),false);
+  const guest=openDeviceBooks(storage);
+  assert.equal(guest.storage.getItem('vi-minh:v1'),null);
+  assert.equal(guest.select('project','B'),false);
+  const second=openDeviceBooks(storage); assert.notEqual(first.prefix,second.prefix);
+  assert.equal(second.storage.getItem('vi-minh:v1'),null);
+  second.storage.setItem('vi-minh:v1','second ledger');
+  second.select('project','A');
+  assert.equal(openDeviceBooks(storage).storage.getItem('vi-minh:v1'),'old ledger');
+});
+
+test('independent offline edits stay on their respective devices until the owner resolves them', async () => {
+  const server = new Server(), a=automaticDevice(server), b=automaticDevice(server);
+  withTransaction(a, 1200, 'seed'); await a.sync.start(); await b.sync.start();
+  b.online(false);
+  withTransaction(b, 350, 'phone-only'); await b.sync.localChanged();
+  withTransaction(a, 650, 'desktop-only'); await a.sync.localChanged(); await wait();
+  b.online(true); await b.sync.resume(); await wait();
+  assert.equal(b.sync.status().conflict,true);
+  assert.ok(b.getLedger().transactions.some(t=>t.id==='phone-only'));
+  assert.ok(server.docs.get('same-user').envelope.state.transactions.some(t=>t.id==='desktop-only'));
+  await b.sync.useRemote();
+  assert.deepEqual(b.getLedger(),a.getLedger());
+});
+
+test('an account cannot claim a surviving legacy vault owned by another account',async()=>{
+  const {openDeviceBooks}=await import('../dist/device-books.js');
+  const storage=new MemStorage(), book=openDeviceBooks(storage);
+  book.storage.setItem('vi-minh:v1','first account');
+  assert.equal(book.select('project','B',{projectId:'project',uid:'A'}),false);
+  const second=openDeviceBooks(storage);
+  assert.equal(second.belongsTo('project','B'),true);
+  assert.equal(second.storage.getItem('vi-minh:v1'),null);
+});
