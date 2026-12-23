@@ -1,10 +1,10 @@
 # Money Management
 
-**Phiên bản 1.7.1** — sổ thu chi tiếng Việt (VND). Bản GitHub Pages tự lưu và đồng bộ sổ qua tài khoản Google, dùng Cloud Firestore tại Singapore.
+**Phiên bản 1.8.0.** Sổ thu chi tiếng Việt (VND). Gõ `cà phê 35k` là ghi xong một khoản. Bản GitHub Pages tự lưu và đồng bộ sổ qua tài khoản Google, dùng Cloud Firestore tại Singapore.
 
 [Mở ứng dụng trên GitHub Pages](https://thanhlampro1012.github.io/money-management/) · [Hướng dẫn vận hành](docs/OPERATIONS.md) · [Đối chiếu tính năng và ưu tiên](docs/COMPARISON.md)
 
-Trong **Cài đặt & dữ liệu**, chọn **Đăng nhập bằng Google**. Sau khi thêm, sửa hoặc xóa, trạng thái **Đã đồng bộ** cho biết Firestore đã nhận sổ. Mở ứng dụng bằng cùng tài khoản trên thiết bị khác để tiếp tục. Sổ cũ có mật khẩu riêng có thể giữ cách bảo vệ cũ hoặc chọn chuyển sang tự lưu theo tài khoản.
+Trong **Cài đặt, Dùng trên nhiều máy**, chọn **Đăng nhập bằng Google**. Sau khi thêm, sửa hoặc xóa, trạng thái **Đã đồng bộ** cho biết Firestore đã nhận sổ. Mở ứng dụng bằng cùng tài khoản trên thiết bị khác để tiếp tục. Sổ cũ có mật khẩu riêng có thể giữ cách bảo vệ cũ hoặc chọn chuyển sang tự lưu theo tài khoản.
 
 [Thiết lập Firebase và Firestore](docs/FIREBASE-SETUP.md) · [Quy tắc truy cập sổ](firestore.rules)
 
@@ -17,21 +17,23 @@ Khi dùng ngoại tuyến, thay đổi được lưu ở trình duyệt. Khi m�
 
 | Khu vực | Chức năng |
 | --- | --- |
-| Tổng quan | Số dư toàn bộ ví; thu, chi và chênh lệch theo tháng; biểu đồ dòng tiền và danh mục chi tiêu. |
-| Giao dịch | Thêm, sửa, xóa khoản thu, chi và chuyển giữa ví; tìm kiếm không dấu; lọc theo tháng, khoảng ngày, loại, danh mục và ví. |
-| Ví | Quản lý ví, số dư ban đầu, số dư hiện tại và giao dịch liên quan; kiểm tra cả ví gửi lẫn ví nhận trước khi xóa. |
-| Danh mục | Tạo danh mục thu/chi riêng, đổi tên, biểu tượng và màu; giữ danh mục đang được giao dịch, ngân sách hoặc lịch định kỳ tham chiếu. |
-| Khoản định kỳ | Lịch thu/chi hằng tuần, tháng, năm; xác nhận ghi từng kỳ với số tiền/ngày thực tế, bỏ kỳ hoặc tạm dừng. |
-| Ngân sách | Một hạn mức cho từng danh mục trong từng tháng; thông báo ở Tổng quan khi dùng từ 80% hoặc chạm/vượt hạn mức. |
-| Mục tiêu | Theo dõi số đã để dành, số tiền đích và thời hạn; số liệu mục tiêu tách khỏi số dư ví. |
-| Báo cáo và Excel | Xuất `.xlsx` thật gồm hai sheet Theo ngày và Giao dịch, tổng bằng công thức, đủ mọi trang trong bộ lọc hiện tại. |
+| Ghi nhanh | Một dòng chữ hiểu số tiền (`35k`, `1tr2`, `85.000`), ngày (`hôm qua`, `thứ 6`, `ngày 15`, `3/12`), danh mục, ví (`bằng momo`) và chuyển ví (`rút tiền 1tr`). Ghi được nhiều khoản một lần, cách nhau bằng dấu phẩy. Xem trước và sửa ngay trên dòng, có Hoàn tác. Xử lý hoàn toàn trên máy ([dist/quick.js](dist/quick.js)). |
+| Tháng này | Số đã chi so với đúng cùng ngày tháng trước, tiền còn trong ví, mức còn tiêu được mỗi ngày, cột chi theo ngày, khoản sắp tới hạn. |
+| Sổ ghi | Trang sổ kẻ cột thu, chi và số dư cuối ngày; tìm không dấu; lọc theo tháng, khoảng ngày, loại, danh mục và ví. |
+| Ngân sách | Một mức cho từng danh mục trong từng tháng, vạch hôm nay trên thước, chép mức từ tháng trước. |
+| Để dành | Thẻ mười ô đóng dấu cho mỗi món muốn có và số cần cất mỗi tháng để kịp hẹn; tách khỏi số dư ví. |
+| Ví | Số dư từng ví, chuyển giữa ví, và Đếm lại tiền: nhập số tiền thật, sổ ghi phần chênh. |
+| Định kỳ | Lịch thu, chi hằng tuần, tháng, năm; ghi từng kỳ với số tiền và ngày thực tế, bỏ kỳ hoặc tạm dừng. |
+| Nhìn lại | Vài câu kể lại tháng, tiền đi đâu, so các tháng gần đây. |
+| Danh mục | Tạo và đổi tên danh mục riêng; dòng ghi nhanh nhận ra tên bạn đặt. |
+| Bảng Excel | Xuất `.xlsx` gồm hai sheet Theo ngày và Giao dịch, tổng bằng công thức, đủ mọi trang trong bộ lọc hiện tại. |
 | Giao diện | Chế độ Sáng, Tối hoặc Theo hệ thống; nhớ lựa chọn trên trình duyệt. |
 | Trên điện thoại | Biểu tượng ví cho Android/iPhone, thêm vào màn hình chính, mở và ghi sổ ngoại tuyến sau khi tải đủ app; cập nhật phiên bản khi bạn chọn. |
 | Sao lưu file | Cập nhật file JSON đã chọn khi trình duyệt hỗ trợ và còn quyền ghi; hoặc chủ động bật tải một JSON mới sau mỗi lần lưu. Có tải thủ công và chia sẻ file qua hệ điều hành. |
 | Phục hồi | Tối đa 30 bản lịch sử trên thiết bị, thêm một trạng thái trước lần lưu gần nhất; kiểm tra JSON trước khi nhập hoặc khôi phục. |
 | Kiểm tra khi lưu | Kiểm tra dữ liệu, bảo toàn sổ khi ghi thất bại và phát hiện phiên dữ liệu đã thay đổi ở tab khác. |
 
-Một trình duyệt chưa có sổ sẽ bắt đầu bằng **sổ trống**, gồm ví Tiền mặt có số dư ban đầu bằng 0. Dữ liệu đã có từ phiên bản trước được giữ lại. Có thể chủ động nạp dữ liệu mẫu trong **Cài đặt & dữ liệu**; thao tác này cần xác nhận vì thay thế sổ hiện tại.
+Một trình duyệt chưa có sổ sẽ bắt đầu bằng **sổ trống**, gồm ví Tiền mặt có số dư ban đầu bằng 0. Dữ liệu đã có từ phiên bản trước được giữ lại. Có thể chủ động nạp dữ liệu mẫu trong **Cài đặt, Dùng trên nhiều máy**; thao tác này cần xác nhận vì thay thế sổ hiện tại.
 
 ## Chạy và kiểm tra trên máy
 
@@ -52,14 +54,14 @@ Kiểm thử sử dụng `node:test`, bao gồm tính đúng của số dư và 
 
 ## Bắt đầu sử dụng
 
-1. Vào **Ví của tôi**, thêm các ví cần theo dõi và nhập số dư tại thời điểm bắt đầu ghi sổ.
+1. Vào **Ví**, thêm các ví cần theo dõi và nhập số dư tại thời điểm bắt đầu ghi sổ.
 2. Ghi khoản thu hoặc chi với ngày thực tế. Chọn **Chuyển giữa ví** khi chỉ di chuyển tiền giữa các ví đang theo dõi, chẳng hạn rút tiền ngân hàng về tiền mặt.
 3. Chọn tháng để xem báo cáo và đặt ngân sách cho các danh mục cần kiểm soát.
 4. Tạo mục tiêu nếu muốn theo dõi riêng tiền đã để dành. Cập nhật mục tiêu không tự chuyển tiền hay tạo giao dịch.
-5. Trong **Cài đặt & dữ liệu → Sao lưu tự động**, chọn file JSON tự cập nhật nếu có nút **Chọn file sao lưu**, hoặc bật **Tải một bản JSON sau mỗi lần lưu**. Mặc định hai cách sao lưu ra file đều tắt cho đến khi bạn chọn; lịch sử trên thiết bị được tạo tự động sau các thay đổi đã lưu.
+5. Trong **Cài đặt, Tự sao lưu và lịch sử 30 bản**, chọn file JSON tự cập nhật nếu có nút **Chọn chỗ lưu**, hoặc bật **Tải một bản sau mỗi lần lưu**. Mặc định hai cách sao lưu ra file đều tắt cho đến khi bạn chọn; lịch sử trên thiết bị được tạo tự động sau các thay đổi đã lưu.
 6. Giữ thêm JSON ở nơi riêng tư trước khi đổi thiết bị, thêm lại app màn hình chính, đổi địa chỉ website hoặc xóa dữ liệu trình duyệt. Kiểm tra file thực tế đã có ở nơi bạn chọn.
 
-Trong **Danh mục**, thêm các nhóm thu/chi phù hợp với bạn. Trong **Khoản định kỳ**, tạo mẫu cho tiền nhà, hóa đơn hoặc lương. Lịch chỉ hiển thị khoản sắp đến hạn/quá hạn khi mở app; chỉ thao tác **Ghi vào sổ** và xác nhận lưu mới tạo giao dịch thực tế. **Bỏ kỳ này** chỉ tiến lịch, **Tạm dừng** giữ nguyên kỳ chờ. Các lịch không thực hiện thanh toán hoặc gửi thông báo nền.
+Trong **Danh mục**, thêm các nhóm thu/chi phù hợp với bạn. Trong **Định kỳ**, tạo mẫu cho tiền nhà, hóa đơn hoặc lương. Lịch chỉ hiển thị khoản sắp đến hạn/quá hạn khi mở app; chỉ thao tác **Ghi vào sổ** và xác nhận lưu mới tạo giao dịch thực tế. **Bỏ kỳ này** chỉ tiến lịch, **Tạm dừng** giữ nguyên kỳ chờ. Các lịch không thực hiện thanh toán hoặc gửi thông báo nền.
 
 ### Cách tính
 
@@ -107,7 +109,7 @@ Nhập JSON kiểm tra cấu trúc, số tiền, ngày, danh mục, ví, lịch 
 | Cách giữ dữ liệu | Hoạt động và giới hạn |
 | --- | --- |
 | **File JSON tự cập nhật** | Chọn file và cấp quyền một lần bằng nút trong Cài đặt. Sau mỗi thay đổi được lưu, app ghi lại toàn bộ sổ vào file đó. Giữ app mở đến khi hiện **Đã sao lưu file**. Khi quyền hết hiệu lực, bấm **Cho phép ghi file**; app không tự mở hộp cấp quyền lúc khởi động. |
-| **Tải một bản JSON sau mỗi lần lưu** | Tùy chọn thay cho cập nhật một file; mỗi thay đổi yêu cầu tải file mới có dấu thời gian. Trình duyệt có thể chặn tải nhiều file hoặc yêu cầu bạn chọn nơi lưu. App chỉ biết đã yêu cầu tải, không xác nhận hệ điều hành đã lưu thành công. |
+| **Tải một bản sau mỗi lần lưu** | Tùy chọn thay cho cập nhật một file; mỗi thay đổi yêu cầu tải file mới có dấu thời gian. Trình duyệt có thể chặn tải nhiều file hoặc yêu cầu bạn chọn nơi lưu. App chỉ biết đã yêu cầu tải, không xác nhận hệ điều hành đã lưu thành công. |
 | **Lịch sử phục hồi tự động** | Giữ tối đa 30 mốc lưu gần nhất trong IndexedDB, bỏ qua bản trùng liên tiếp, tự tạo sau khi sổ chính lưu thành công. Có thể tải hoặc khôi phục từng bản. Lịch sử ở cùng trình duyệt và origin, không phải bản sao cloud. |
 | **Tải / chia sẻ thủ công** | Dùng **Tải bản sao JSON** hoặc **Lưu / chia sẻ bản sao**. Nếu thiết bị hỗ trợ chia sẻ file, chọn ứng dụng Tệp, iCloud Drive hoặc nơi riêng của bạn trong bảng chia sẻ. Nếu không hỗ trợ, app dùng lượt tải JSON thông thường. |
 
