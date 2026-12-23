@@ -1,14 +1,13 @@
 /* Only the public application shell belongs in this cache. Financial data stays
  * in the storage/backup layers; other projects on the same origin are untouched.
  * Bump VERSION for every release that changes a precached file. */
-const VERSION = '1.8.0-so-quy';
+const VERSION = '1.7.1-offline-navigation';
 const SCOPE = new URL(self.registration.scope);
 const CACHE_PREFIX = `money-management:${SCOPE.href}:`;
 const CACHE_NAME = `${CACHE_PREFIX}${VERSION}`;
 const APP_FILES = [
   'index.html', 'app.js', 'finance.js', 'storage.js', 'backup.js', 'input.js',
-  'theme.js', 'export.js', 'export-template.js', 'styles.css', 'mobile.css', 'quick.js', 'insight.js',
-  'fonts/archivo-latin.woff2', 'fonts/archivo-vietnamese.woff2',
+  'theme.js', 'export.js', 'export-template.js', 'styles.css', 'mobile.css',
   'pwa.js', 'vault.js', 'cloud.js', 'device-books.js', 'firebase-sync.js', 'firebase-transport.js', 'manifest.webmanifest', 'icon.svg', 'icons/apple-touch-icon.png',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png',
 ];
