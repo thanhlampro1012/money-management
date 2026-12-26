@@ -8,7 +8,15 @@ import { MAX_ENVELOPE_BYTES, utf8ByteLength, serializeEnvelope, shouldFallbackTo
 
 const config={apiKey:'test-public-api-key',authDomain:'money-test.firebaseapp.com',projectId:'money-test',appId:'1:123:web:abc'};
 const clone=x=>structuredClone(x);
-const wait = async()=>{await new Promise(resolve=>setTimeout(resolve,5));};
+const settle = async(ms = 15)=>{await new Promise(resolve=>setTimeout(resolve,ms));};
+async function waitUntil(check, label = 'condition', timeoutMs = 2000){
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (check()) return;
+    await new Promise(resolve => setTimeout(resolve, 2));
+  }
+  assert.ok(check(), `Timed out waiting for ${label} after ${timeoutMs}ms`);
+}
 class MemStorage{
   constructor(){this.store=new Map()}
   getItem(k){return this.store.has(k)?this.store.get(k):null}
@@ -91,7 +99,8 @@ test('online changes automatically sync and appear on another clean device',asyn
   await a.sync.start();await a.sync.createCloud('a long independent password');
   await b.sync.start();await b.sync.connectCloud('a long independent password');await b.sync.useRemote();
   let s=a.getLedger();s.profile.name='Thay đổi A';a.putLedger(s);
-  await a.sync.localChanged();await wait();
+  await a.sync.localChanged();
+  await waitUntil(()=>b.sync.status().revision===2 && b.getLedger().profile.name==='Thay đổi A','b receives rev 2');
   assert.equal(server.docs.get('same-user').revision,2);
   assert.equal(b.getLedger().profile.name,'Thay đổi A');
   assert.equal(b.sync.status().conflict,false);
@@ -102,7 +111,8 @@ test('offline edits stay local and a later connection flushes only against expec
   await a.sync.start();await a.sync.createCloud('a long independent password');
   a.online(false);let s=a.getLedger();s.profile.name='Offline A';a.putLedger(s);
   await a.sync.localChanged();assert.equal(server.docs.get('same-user').revision,1);
-  a.online(true);await a.sync.check();await a.sync.flush();await wait();
+  a.online(true);await a.sync.check();await a.sync.flush();
+  await waitUntil(()=>server.docs.get('same-user').revision===2 && !a.sync.status().dirty,'a flushes rev 2');
   assert.equal(server.docs.get('same-user').revision,2);
   assert.equal(a.sync.status().dirty,false);
 });
@@ -113,7 +123,8 @@ test('two offline devices making different changes never overwrite silently',asy
   await b.sync.start();await b.sync.connectCloud('a long independent password');await b.sync.useRemote();
   b.online(false);
   let bs=b.getLedger();bs.profile.name='B offline';b.putLedger(bs);await b.sync.localChanged();
-  let as=a.getLedger();as.profile.name='A online';a.putLedger(as);await a.sync.localChanged();await wait();
+  let as=a.getLedger();as.profile.name='A online';a.putLedger(as);await a.sync.localChanged();
+  await waitUntil(()=>server.docs.get('same-user').revision===2,'a publishes rev 2');
   assert.equal(server.docs.get('same-user').revision,2);
   assert.equal(b.getLedger().profile.name,'B offline');
   b.online(true);await b.sync.check();
@@ -129,7 +140,8 @@ test('owner can explicitly keep local after conflict, with CAS preserving new ex
   await a.sync.start();await a.sync.createCloud('a long independent password');
   await b.sync.start();await b.sync.connectCloud('a long independent password');await b.sync.useRemote();
   b.online(false);let bs=b.getLedger();bs.profile.name='B wants to keep';b.putLedger(bs);await b.sync.localChanged();
-  let as=a.getLedger();as.profile.name='A';a.putLedger(as);await a.sync.localChanged();await wait();
+  let as=a.getLedger();as.profile.name='A';a.putLedger(as);await a.sync.localChanged();
+  await waitUntil(()=>server.docs.get('same-user').revision===2,'a publishes rev 2 before keepLocal');
   b.online(true);await b.sync.check();assert.equal(b.sync.status().conflict,true);
   await b.sync.keepLocal();assert.equal(server.docs.get('same-user').revision,3);
   assert.equal(b.sync.status().conflict,false);
@@ -140,7 +152,8 @@ test('open form prevents remote auto-replace until user explicitly accepts',asyn
   await a.sync.start();await a.sync.createCloud('a long independent password');
   await b.sync.start();await b.sync.connectCloud('a long independent password');await b.sync.useRemote();
   b.safe(false);const initial=b.getLedger().profile.name;
-  let s=a.getLedger();s.profile.name='New remote';a.putLedger(s);await a.sync.localChanged();await wait();
+  let s=a.getLedger();s.profile.name='New remote';a.putLedger(s);await a.sync.localChanged();
+  await waitUntil(()=>b.sync.status().incoming===true,'b flags incoming while form open');
   assert.equal(b.getLedger().profile.name,initial);
   assert.equal(b.sync.status().incoming,true);
   b.safe(true);await b.sync.useRemote();assert.equal(b.getLedger().profile.name,'New remote');
@@ -198,7 +211,7 @@ test('a local edit during async remote decryption never gets overwritten automat
   await started;
   const bData=b.getLedger();bData.profile.name='Giao dịch lưu tại máy';b.putLedger(bData);
   release();
-  await wait();
+  await waitUntil(()=>b.sync.status().conflict===true && b.sync.status().incoming===true,'b flags conflict after slow decrypt');
   assert.equal(b.getLedger().profile.name,'Giao dịch lưu tại máy');
   assert.equal(b.sync.status().conflict,true);
   assert.equal(b.sync.status().incoming,true);
@@ -258,9 +271,10 @@ test('older remote decrypt completion cannot roll back a newer Firestore revisio
   let ledger=a.getLedger();ledger.profile.name='Old remote';a.putLedger(ledger);
   await a.sync.localChanged(); await paused;
   ledger=a.getLedger();ledger.profile.name='Newest remote';a.putLedger(ledger);
-  await a.sync.localChanged();await wait();
+  await a.sync.localChanged();
+  await waitUntil(()=>b.sync.status().revision===3 && b.getLedger().profile.name==='Newest remote','b applies rev 3');
   assert.equal(b.getLedger().profile.name,'Newest remote');
-  release(); await wait();
+  release(); await settle();
   assert.equal(b.getLedger().profile.name,'Newest remote');
   assert.equal(b.sync.status().revision,3);
 });
@@ -331,7 +345,8 @@ test('Google account opens without passwords or downloads and both devices save 
   await b.sync.start();
   assert.deepEqual(b.getLedger(), a.getLedger());
   withTransaction(b, 12000, 'e2');
-  await b.sync.localChanged(); await wait();
+  await b.sync.localChanged();
+  await waitUntil(()=>a.sync.status().revision===2 && a.sync.status().status==='synced' && a.getLedger().transactions.length===2,'a syncs e2');
   assert.deepEqual(a.getLedger(), b.getLedger());
   assert.equal(a.sync.status().status,'synced');
 });
@@ -344,7 +359,8 @@ test('empty sign-in never seeds an empty cloud and conflicting first connections
   assert.equal(b.sync.status().conflict,true);
   assert.equal(b.getLedger().transactions[0].id,'on-b');
   assert.equal(server.docs.get('same-user').envelope.state.transactions[0].id,'on-a');
-  await b.sync.keepLocal(); await wait();
+  await b.sync.keepLocal();
+  await waitUntil(()=>a.sync.status().revision===2 && a.getLedger().transactions[0]?.id==='on-b','a receives keepLocal rev 2');
   assert.equal(a.getLedger().transactions[0].id,'on-b');
 });
 
@@ -355,7 +371,8 @@ test('offline edits catch up after a reload through the durable account checkpoi
   assert.equal(server.docs.get('same-user').revision,1);
   const reloaded = automaticDevice(server, {initial:a.getLedger()});
   reloaded.sync.bookStorage=a.storage;
-  await reloaded.sync.start(); await reloaded.sync.flush(); await wait();
+  await reloaded.sync.start(); await reloaded.sync.flush();
+  await waitUntil(()=>server.docs.get('same-user').revision===2,'reloaded flushes queued edit');
   assert.equal(server.docs.get('same-user').revision,2);
   assert.deepEqual(server.docs.get('same-user').envelope.state.transactions.map(t=>t.id),['first','queued']);
 });
@@ -364,13 +381,21 @@ test('legacy protection stays in place until migration is explicitly selected', 
   const server = new Server(), old = makeDevice(server);
   withTransaction(old, 300, 'protected'); await old.sync.start();
   await old.sync.createCloud('example ledger password');
+  // 1. New device sees needs-key and cannot silently migrate protected cloud
   const b = automaticDevice(server); await b.sync.start();
   assert.equal(b.sync.status().status, 'needs-key');
   const before=clone(server.docs.get('same-user'));
   await assert.rejects(()=>b.sync.enableAccountSync());
   assert.deepEqual(server.docs.get('same-user'),before);
+  // 2. Owner explicitly selects migration on unlocked device; b converges to same revision & single transaction
   old.sync.automatic=true;
-  await old.sync.enableAccountSync(); await wait();
+  await old.sync.enableAccountSync();
+  const targetRev = server.docs.get('same-user').revision;
+  await waitUntil(()=>b.sync.status().revision===targetRev && b.sync.status().status==='synced','b converges after explicit migration');
+  assert.equal(old.sync.status().revision, targetRev);
+  assert.equal(b.sync.status().revision, targetRev);
+  assert.equal(b.getLedger().transactions.length, 1);
+  assert.equal(b.getLedger().transactions[0].id, 'protected');
   assert.deepEqual(b.getLedger(),old.getLedger());
   assert.equal(old.sync.status().accountMode,true);
 });
@@ -397,8 +422,10 @@ test('independent offline edits stay on their respective devices until the owner
   withTransaction(a, 1200, 'seed'); await a.sync.start(); await b.sync.start();
   b.online(false);
   withTransaction(b, 350, 'phone-only'); await b.sync.localChanged();
-  withTransaction(a, 650, 'desktop-only'); await a.sync.localChanged(); await wait();
-  b.online(true); await b.sync.resume(); await wait();
+  withTransaction(a, 650, 'desktop-only'); await a.sync.localChanged();
+  await waitUntil(()=>server.docs.get('same-user').revision===2,'a pushes desktop-only');
+  b.online(true); await b.sync.resume();
+  await waitUntil(()=>b.sync.status().conflict===true,'b detects offline conflict');
   assert.equal(b.sync.status().conflict,true);
   assert.ok(b.getLedger().transactions.some(t=>t.id==='phone-only'));
   assert.ok(server.docs.get('same-user').envelope.state.transactions.some(t=>t.id==='desktop-only'));
@@ -489,7 +516,7 @@ test('needsSignOutWarning flags dirty offline edits and conflicts before sign-ou
   await b.sync.start();
   withTransaction(b, 35000, 'remote-edit');
   await b.sync.localChanged();
-  await wait();
+  await waitUntil(()=>server.docs.get('same-user').revision===2,'b pushes remote-edit');
   a.online(true);
   await a.sync.check();
   assert.equal(a.sync.status().conflict, true);
@@ -499,10 +526,12 @@ test('needsSignOutWarning flags dirty offline edits and conflicts before sign-ou
   assert.equal(a.sync.needsSignOutWarning(), false);
 });
 
-test('app UI wires sign-out guard, undo toast, partial search, accordions, quick-entry and reimbursable toggle', async () => {
+test('app UI wires sign-out guard, undo toast, bookEpoch cross-book protection, partial search, accordions, quick-entry and reimbursable toggle', async () => {
   const app = await readFile(new URL('../dist/app.js', import.meta.url), 'utf8');
   assert.match(app, /needsSignOutWarning\(\)/);
   assert.match(app, /actionLabel:'Hoàn tác'/);
+  assert.match(app, /const deletedBookEpoch=bookEpoch/);
+  assert.match(app, /if\(bookEpoch!==deletedBookEpoch\|\|books\.prefix!==deletedBookPrefix/);
   assert.match(app, /function renderTransactionResults\(/);
   assert.match(app, /settings-accordion/);
   assert.match(app, /quick-entry-input/);
