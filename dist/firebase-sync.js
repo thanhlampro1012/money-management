@@ -5,6 +5,7 @@
  */
 import { createEmptyState, validateState } from './finance.js';
 import { deriveCloudKey, encryptCloudState, decryptCloudState } from './cloud.js';
+import { shouldFallbackToRedirect } from './firebase-transport.js';
 
 const ACCOUNT_FORMAT = 'money-management-account-v1';
 const CHECKPOINT = 'money-management:account-checkpoint:v1';
@@ -90,11 +91,23 @@ export class FirebaseLedgerSync {
     this._started = true; this._notify({ status: 'connecting', error: '' });
     try {
       this.transport = await this.makeTransport(this.config);
+      // Handle returning from signInWithRedirect (e.g. iOS PWA / WebView fallback).
+      let redirectUser = null;
+      if (typeof this.transport.getRedirectResult === 'function') {
+        try {
+          const redirectResult = await this.transport.getRedirectResult();
+          if (redirectResult?.user) {
+            redirectUser = { uid: redirectResult.user.uid, email: redirectResult.user.email || '' };
+          }
+        } catch (error) {
+          this._fail(error);
+        }
+      }
       // The Firebase auth observer normally fires, but test adapters may expose
       // only currentUser and must still be able to restore a session.
-      const user = this.transport.currentUser?.();
+      const user = redirectUser || this.transport.currentUser?.();
       if (user && (!this.user || !this._unsub)) await this._authChanged(user);
-      else if (!user && !this.user) this._notify({ status: 'signed-out' });
+      else if (!user && !this.user && this.view.status !== 'error') this._notify({ status: 'signed-out' });
     } catch (error) { this._started = false; this._fail(error); }
     return this.status();
   }
@@ -117,8 +130,25 @@ export class FirebaseLedgerSync {
   async signInGoogle() {
     // Open the provider window directly from the user's click.
     if (!this.transport) throw problem('NETWORK', 'Chưa kết nối được Google. Hãy kiểm tra mạng rồi kết nối lại.');
-    const result = await this.transport.signInGoogle();
+    let result;
+    try {
+      result = await this.transport.signInGoogle();
+    } catch (error) {
+      if (shouldFallbackToRedirect(error) && typeof this.transport.signInGoogleRedirect === 'function') {
+        await this.transport.signInGoogleRedirect();
+        this._notify({ status: 'connecting', error: '' });
+        return { ...this.status(), redirected: true };
+      }
+      throw error;
+    }
+    if (result?.redirected) {
+      this._notify({ status: 'connecting', error: '' });
+      return { ...this.status(), redirected: true };
+    }
     return this._finishSignIn(result);
+  }
+  needsSignOutWarning() {
+    return Boolean(this.user && (this.view.dirty || this.view.conflict));
   }
   async _finishSignIn(result) {
     const user = result?.user ? { uid: result.user.uid, email: result.user.email || '' } : this.transport.currentUser?.();
@@ -170,9 +200,10 @@ export class FirebaseLedgerSync {
             checkpoint.revision >= 0 && typeof checkpoint.fingerprint === 'string') this.meta = checkpoint;
       }
     }
-    this._notify({ dirty: false, syncing: false, status: user ? 'checking' : 'signed-out', uid: user?.uid || '', email: user?.email || '',
+    const keepError = !user && this.view.status === 'error' && this.view.error ? this.view.error : '';
+    this._notify({ dirty: false, syncing: false, status: user ? 'checking' : (keepError ? 'error' : 'signed-out'), uid: user?.uid || '', email: user?.email || '',
       linked: Boolean(this.meta), revision: this.meta?.revision || 0, lastSyncedAt: this.meta?.lastSyncedAt || null,
-      remoteExists: false, incoming: false, conflict: false, error: '' });
+      remoteExists: false, incoming: false, conflict: false, error: keepError });
     if (!user || !this.transport) return;
     this._unsub = this.transport.subscribe(user.uid, record => {
       if (generation === this._generation) void this._receive(record).catch(error => this._fail(error));

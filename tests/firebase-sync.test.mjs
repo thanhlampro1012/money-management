@@ -4,6 +4,7 @@ import { webcrypto } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createEmptyState } from '../dist/finance.js';
 import { FirebaseLedgerSync, parseFirebaseConfig, loadFirebaseConfig, storeFirebaseConfig, fingerprint } from '../dist/firebase-sync.js';
+import { MAX_ENVELOPE_BYTES, utf8ByteLength, serializeEnvelope, shouldFallbackToRedirect, signInGoogleWithFallback } from '../dist/firebase-transport.js';
 
 const config={apiKey:'test-public-api-key',authDomain:'money-test.firebaseapp.com',projectId:'money-test',appId:'1:123:web:abc'};
 const clone=x=>structuredClone(x);
@@ -155,6 +156,7 @@ test('repository rules are owner-scoped and deny public access', async()=>{
   assert.match(rules,/request\.auth\.uid == uid/);
   assert.match(rules,/allow list, delete: if false/);
   assert.match(rules,/request\.resource\.data\.revision == resource\.data\.revision \+ 1/);
+  assert.match(rules,/request\.resource\.data\.updatedAt == request\.time/);
   assert.doesNotMatch(rules,/allow read, write:\s*if true/);
 });
 
@@ -412,4 +414,97 @@ test('an account cannot claim a surviving legacy vault owned by another account'
   const second=openDeviceBooks(storage);
   assert.equal(second.belongsTo('project','B'),true);
   assert.equal(second.storage.getItem('vi-minh:v1'),null);
+});
+
+test('Firestore envelope limit checks UTF-8 byte length instead of UTF-16 length', () => {
+  assert.equal(utf8ByteLength('ắ'), 3);
+  const vietnamesePayload = { note: 'ắ'.repeat(270_000) };
+  const raw = JSON.stringify(vietnamesePayload);
+  assert.ok(raw.length < MAX_ENVELOPE_BYTES, 'UTF-16 length is below 780k');
+  assert.ok(utf8ByteLength(raw) > MAX_ENVELOPE_BYTES, 'UTF-8 byte length exceeds 780k');
+  assert.throws(() => serializeEnvelope(vietnamesePayload), error => error.code === 'TOO_LARGE');
+  const smallPayload = { note: 'ắ'.repeat(1000) };
+  assert.equal(serializeEnvelope(smallPayload), JSON.stringify(smallPayload));
+});
+
+test('Google sign-in falls back to redirect on popup-blocked/unsupported environments and restores redirect result on init', async () => {
+  assert.equal(shouldFallbackToRedirect({ code: 'auth/popup-blocked' }), true);
+  assert.equal(shouldFallbackToRedirect({ code: 'auth/operation-not-supported-in-this-environment' }), true);
+  assert.equal(shouldFallbackToRedirect({ code: 'auth/popup-closed-by-user' }), false);
+
+  let redirected = 0;
+  const fakeAuthApi = {
+    signInWithPopup: async () => { throw Object.assign(new Error('Blocked'), { code: 'auth/popup-blocked' }); },
+    signInWithRedirect: async () => { redirected++; },
+  };
+  const fallbackResult = await signInGoogleWithFallback(fakeAuthApi, {}, {});
+  assert.deepEqual(fallbackResult, { redirected: true });
+  assert.equal(redirected, 1);
+
+  const closedAuthApi = {
+    signInWithPopup: async () => { throw Object.assign(new Error('Closed'), { code: 'auth/popup-closed-by-user' }); },
+    signInWithRedirect: async () => { redirected++; },
+  };
+  await assert.rejects(() => signInGoogleWithFallback(closedAuthApi, {}, {}), { code: 'auth/popup-closed-by-user' });
+  assert.equal(redirected, 1);
+
+  const server = new Server(), device = makeDevice(server);
+  let redirectCalls = 0;
+  device.sync.makeTransport = async () => ({
+    ...server.transport('redirect-uid'),
+    currentUser: () => null,
+    signInGoogle: async () => { throw Object.assign(new Error('Unsupported'), { code: 'auth/operation-not-supported-in-this-environment' }); },
+    signInGoogleRedirect: async () => { redirectCalls++; },
+    getRedirectResult: async () => null,
+  });
+  await device.sync.start();
+  const signRes = await device.sync.signInGoogle();
+  assert.equal(redirectCalls, 1);
+  assert.equal(signRes.redirected, true);
+
+  // Returning from redirect on a fresh app load picks up getRedirectResult().
+  const returned = makeDevice(server);
+  returned.sync.makeTransport = async () => ({
+    ...server.transport('redirect-uid'),
+    currentUser: () => null,
+    getRedirectResult: async () => ({ user: { uid: 'redirect-uid', email: 'ios@example.com' } }),
+  });
+  await returned.sync.start();
+  assert.equal(returned.sync.status().signedIn, true);
+  assert.equal(returned.sync.status().email, 'ios@example.com');
+});
+
+test('needsSignOutWarning flags dirty offline edits and conflicts before sign-out', async () => {
+  const server = new Server(), a = automaticDevice(server), b = automaticDevice(server);
+  withTransaction(a, 10000, 'seed');
+  await a.sync.start();
+  assert.equal(a.sync.needsSignOutWarning(), false);
+
+  a.online(false);
+  withTransaction(a, 25000, 'offline-edit');
+  await a.sync.localChanged();
+  assert.equal(a.sync.status().dirty, true);
+  assert.equal(a.sync.needsSignOutWarning(), true);
+
+  await b.sync.start();
+  withTransaction(b, 35000, 'remote-edit');
+  await b.sync.localChanged();
+  await wait();
+  a.online(true);
+  await a.sync.check();
+  assert.equal(a.sync.status().conflict, true);
+  assert.equal(a.sync.needsSignOutWarning(), true);
+
+  await a.sync.signOut();
+  assert.equal(a.sync.needsSignOutWarning(), false);
+});
+
+test('app UI wires sign-out guard, undo toast, partial search, accordions, quick-entry and reimbursable toggle', async () => {
+  const app = await readFile(new URL('../dist/app.js', import.meta.url), 'utf8');
+  assert.match(app, /needsSignOutWarning\(\)/);
+  assert.match(app, /actionLabel:'Hoàn tác'/);
+  assert.match(app, /function renderTransactionResults\(/);
+  assert.match(app, /settings-accordion/);
+  assert.match(app, /quick-entry-input/);
+  assert.match(app, /toggle-reimbursed/);
 });

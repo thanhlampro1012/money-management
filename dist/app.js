@@ -1,4 +1,4 @@
-import { getCategories, createEmptyState, createDemoState, localDate, monthKey, shiftMonth, daysInMonth, isValidDate, formatMoney, formatCompact, validateState, deriveMonthly, accountBalance, allTimeBalance, filterTransactions, createRecurringTransaction, skipRecurringOccurrence, uid } from './finance.js';
+import { getCategories, createEmptyState, createDemoState, localDate, monthKey, shiftMonth, daysInMonth, isValidDate, formatMoney, formatCompact, validateState, deriveMonthly, accountBalance, allTimeBalance, filterTransactions, createRecurringTransaction, skipRecurringOccurrence, uid, chartTickIndices, deriveMonthlyTrend, forecastBudgetBurnRate, summarizeReimbursements, toggleTransactionReimbursed, restoreDeletedRecord } from './finance.js';
 
 import { openDeviceBooks, ACTIVE_BOOK } from './device-books.js';
 import { LedgerStore } from './storage.js';
@@ -8,7 +8,7 @@ import { BackupManager } from './backup.js';
 import { LocalVault, EncryptedBackupRepository, unlockVaultBeforeApp, VAULT_KEY } from './vault.js';
 import { GitHubCloudSync } from './cloud.js';
 import { FirebaseLedgerSync } from './firebase-sync.js';
-import { parseVndAmount, formatVndInput } from './input.js';
+import { parseVndAmount, formatVndInput, parseQuickTransaction } from './input.js';
 import { initPwa, renderPwaSettings } from './pwa.js';
 
 initTheme();
@@ -58,8 +58,9 @@ const monthLabel = month => `Tháng ${Number(month.slice(5))}, ${month.slice(0,4
 const dateLabel = date => `${date.slice(8,10)}/${date.slice(5,7)}/${date.slice(0,4)}`;
 const percent = n => new Intl.NumberFormat('vi-VN', {maximumFractionDigits:1}).format(n);
 const routes = [ ['overview','grid','Tổng quan'], ['transactions','exchange','Giao dịch'], ['recurring','calendar','Khoản định kỳ'], ['budgets','pie','Ngân sách'], ['goals','target','Mục tiêu'], ['wallets','wallet','Ví của tôi'], ['categories','grid','Danh mục'], ['reports','chart','Báo cáo'] ];
-const ui = {month:monthKey(localDate()), route:'overview', query:'',type:'all',categoryId:'all',accountId:'all',page:1,allMonths:false,customRange:false,startDate:'',endDate:'',chartMode:'cumulative',menu:false};
+const ui = {month:monthKey(localDate()), route:'overview', query:'',type:'all',categoryId:'all',accountId:'all',reimbursement:'all',page:1,allMonths:false,customRange:false,startDate:'',endDate:'',chartMode:'cumulative',menu:false};
 let storageIssue = '', corruptRaw = null, lastFocus = null;
+let commitSeq = 0;
 let formDirty = false;
 let pendingStorageRefresh = false;
 let profileDraft = null;
@@ -110,10 +111,19 @@ function loadState() {
   return result.state;
 }
 
+let bookEpoch = 0;
+function clearActionToasts() {
+  const region = $('#toast-region');
+  if (region) region.querySelectorAll('.toast.has-action').forEach(el => el.remove());
+}
+
 async function applyStorageRefresh(notify = false) {
   if (vault.enabled) await vault.refresh();
   pendingStorageRefresh = false;
   const latest = ledger.refresh();
+  commitSeq++;
+  bookEpoch++;
+  clearActionToasts();
   state = latest.state; storageIssue = latest.issue; corruptRaw = latest.corruptRaw;
   sanitizeFilters(); render();
   if (notify) toast(latest.issue || 'Đã cập nhật dữ liệu từ tab khác.', Boolean(latest.issue));
@@ -136,6 +146,7 @@ async function commit(next, { replace = false, reason = 'Cập nhật sổ', clo
   try { const raw = readPrimaryRaw(); if (typeof raw === 'string') previousPersistedState = validateState(JSON.parse(raw)); } catch { /* Guard corrupt prior revisions. */ }
   try {
     state = ledger.save(next, { replace });
+    if (replace) { bookEpoch++; clearActionToasts(); }
     // In encrypted mode LedgerStore writes into an in-memory adapter. Do not
     // report success until WebCrypto has encrypted and committed the revision.
     if (vault.enabled) await vault.flush();
@@ -165,6 +176,7 @@ async function commit(next, { replace = false, reason = 'Cập nhật sổ', clo
   }
   savingLedger = false;
   if (JSON.stringify(state) !== previous) {
+    commitSeq++;
     if (firebasePush && firebaseSync?.status().signedIn) void firebaseSync.localChanged().catch(error => toast(error.message, true));
     try {
       if (previousPersistedState) backups.record(previousPersistedState, 'Trước khi thay đổi sổ', {historyOnly:true}).catch(()=>{});
@@ -180,17 +192,46 @@ async function commit(next, { replace = false, reason = 'Cập nhật sổ', clo
   sanitizeFilters(); render(); return true;
 }
 
-function toast(message, error = false) {
+function toast(message, options = false) {
+  const opts = typeof options === 'object' && options !== null ? options : { error: Boolean(options) };
+  const isError = Boolean(opts.error);
   const region = $('#toast-region');
-  const item = document.createElement('div'); item.className = `toast${error?' error':''}`;
-  item.innerHTML = `${icon(error?'info':'check')}<span>${esc(message)}</span>`;
-  region.append(item); setTimeout(() => item.remove(), error?7500:4200);
+  const item = document.createElement('div');
+  const hasAction = Boolean(opts.actionLabel && typeof opts.onAction === 'function');
+  item.className = `toast${isError ? ' error' : ''}${hasAction ? ' has-action' : ''}`;
+  item.innerHTML = `${icon(isError ? 'info' : 'check')}<span>${esc(message)}</span>`;
+  let timer = null;
+  const duration = opts.duration ?? (isError || hasAction ? 7500 : 4200);
+  const armTimer = (ms = duration) => {
+    clearTimeout(timer);
+    timer = setTimeout(() => { if (!item.matches(':hover, :focus-within')) item.remove(); }, ms);
+  };
+  item.addEventListener('pointerenter', () => clearTimeout(timer));
+  item.addEventListener('focusin', () => clearTimeout(timer));
+  item.addEventListener('pointerleave', () => armTimer(3000));
+  item.addEventListener('focusout', () => armTimer(3000));
+  if (hasAction) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'btn ghost small toast-action';
+    btn.textContent = opts.actionLabel;
+    btn.addEventListener('click', () => {
+      if (btn.disabled) return;
+      btn.disabled = true;
+      clearTimeout(timer);
+      item.remove();
+      void opts.onAction();
+    });
+    item.append(btn);
+  }
+  region.append(item);
+  armTimer();
 }
 
 function getRoute() { const r = location.hash.slice(1); return [...routes.map(r=>r[0]),'settings'].includes(r) ? r : 'overview'; }
-function currentTransactions() { return filterTransactions(state,{month:ui.allMonths||ui.customRange?'':ui.month,startDate:ui.customRange?ui.startDate:'',endDate:ui.customRange?ui.endDate:'',type:ui.type,categoryId:ui.categoryId,accountId:ui.accountId,query:ui.query}); }
+function currentTransactions() { return filterTransactions(state,{month:ui.allMonths||ui.customRange?'':ui.month,startDate:ui.customRange?ui.startDate:'',endDate:ui.customRange?ui.endDate:'',type:ui.type,categoryId:ui.categoryId,accountId:ui.accountId,reimbursement:ui.reimbursement,query:ui.query}); }
 function transactionScope() { return ui.customRange?`${dateLabel(ui.startDate)} – ${dateLabel(ui.endDate)}`:ui.allMonths?'Tất cả thời gian':monthLabel(ui.month); }
-function transactionFilterLabel() { return [ui.type!=='all'?({income:'Thu nhập',expense:'Chi tiêu',transfer:'Chuyển giữa ví'}[ui.type]):'Tất cả loại giao dịch',ui.accountId!=='all'?account(ui.accountId)?.name:'Tất cả ví',ui.categoryId!=='all'?category(ui.categoryId)?.name:'Tất cả danh mục',ui.query?`Tìm kiếm: ${ui.query}`:''].filter(Boolean).join(' · '); }
+function transactionFilterLabel() { return [ui.type!=='all'?({income:'Thu nhập',expense:'Chi tiêu',transfer:'Chuyển giữa ví'}[ui.type]):'Tất cả loại giao dịch',ui.accountId!=='all'?account(ui.accountId)?.name:'Tất cả ví',ui.categoryId!=='all'?category(ui.categoryId)?.name:'Tất cả danh mục',ui.reimbursement==='pending'?'Chỉ khoản chờ hoàn tiền':ui.reimbursement==='reimbursed'?'Đã hoàn tiền':'',ui.query?`Tìm kiếm: ${ui.query}`:''].filter(Boolean).join(' · '); }
 function monthControl() {
   return `<div class="month-control"><button class="icon-btn" data-action="month-prev" aria-label="Tháng trước" ${ui.month==='1900-01'?'disabled':''}>${icon('chevronLeft')}</button><label class="visually-hidden" for="selected-month">Tháng xem báo cáo</label><span class="month-input-wrap"><span class="month-caption" aria-hidden="true">${monthLabel(ui.month)}</span><input type="month" id="selected-month" value="${ui.month}" min="1900-01" max="9999-12" required></span><button class="icon-btn" data-action="month-next" aria-label="Tháng sau" ${ui.month==='9999-12'?'disabled':''}>${icon('chevron')}</button></div>`;
 }
@@ -248,7 +289,7 @@ function flowChart(m) {
   const y=n=>h-bottom-n/max*(h-top-bottom);
   const line=type=>rows.map((r,i)=>`${i?'L':'M'}${x(i).toFixed(2)},${y(r[type]).toFixed(2)}`).join(' ');
   const grid=Array.from({length:5},(_,i)=>{const v=max*i/4;return `<line x1="${left}" y1="${y(v)}" x2="${w-right}" y2="${y(v)}" stroke="var(--chart-grid)" stroke-dasharray="4 5"/><text x="${left-12}" y="${y(v)+4}" text-anchor="end">${esc(formatCompact(v))}</text>`;}).join('');
-  const ticks=[0,4,9,14,19,24,rows.length-1].filter((v,i,a)=>a.indexOf(v)===i&&v<rows.length);
+  const ticks=chartTickIndices(rows.length);
   const tip=i=>`Ngày ${rows[i].day}: Thu ${formatMoney(rows[i].income)}, chi ${formatMoney(rows[i].expense)}${ui.chartMode==='cumulative'?' (lũy kế)':''}`;
   return `<div class="flow-chart"><svg viewBox="0 0 ${w} ${h}" role="img" aria-label="Biểu đồ ${ui.chartMode==='cumulative'?'lũy kế':'theo ngày'}: thu nhập ${money(m.income)}, chi tiêu ${money(m.expense)}">${grid}<path d="${line('income')}" fill="none" stroke="var(--chart-income)" stroke-width="3" stroke-linejoin="round"/><path d="${line('expense')}" fill="none" stroke="var(--chart-expense)" stroke-width="2.6" stroke-linejoin="round"/>${ticks.map(i=>`<text x="${x(i)}" y="${h-10}" text-anchor="middle">${String(i+1).padStart(2,'0')}/${ui.month.slice(5)}</text>`).join('')}${rows.map((r,i)=>`<circle cx="${x(i)}" cy="${y(r.income)}" r="6" fill="transparent"><title>${esc(tip(i))}</title></circle><circle cx="${x(i)}" cy="${y(r.expense)}" r="6" fill="transparent"><title>${esc(tip(i))}</title></circle>`).join('')}</svg></div>`;
 }
@@ -266,11 +307,18 @@ function transactionRows(transactions, compact=false) {
   return transactions.map(t => {
     const c = category(t.categoryId);
     const isTransfer = t.type === 'transfer';
+    const isReimb = t.type === 'expense' && Boolean(t.reimbursable);
     const walletLabel = isTransfer
       ? `${account(t.accountId)?.name || 'Ví'} → ${account(t.transferToAccountId)?.name || 'Ví'}`
       : account(t.accountId)?.name || 'Ví';
     const sign = t.type === 'income' ? '+' : t.type === 'expense' ? '−' : '';
-    return `<tr><td><div class="transaction-description"><span class="transaction-icon">${icon(c?.icon)}</span><div><strong class="transaction-title" title="${esc(t.note || c?.name)}">${esc(t.note || c?.name || 'Giao dịch')}</strong><span class="transaction-date">${dateLabel(t.date)}${compact?' · '+esc(walletLabel):''}</span></div></div></td><td><span class="category-badge">${esc(c?.name || 'Khác')}</span></td>${compact?'':`<td><span class="account-pill">${esc(walletLabel)}</span></td>`}<td class="amount ${t.type==='income'?'positive':isTransfer?'transfer-amount':''}">${sign}${money(t.amount)}${isTransfer?'<span class="amount-detail">Chuyển giữa ví</span>':''}</td><td><div class="row-actions"><button class="icon-btn" data-action="edit-transaction" data-id="${esc(t.id)}" aria-label="Sửa ${esc(t.note || c?.name)}">${icon('edit')}</button>${compact?'':`<button class="icon-btn" data-action="delete-transaction" data-id="${esc(t.id)}" aria-label="Xóa ${esc(t.note || c?.name)}">${icon('trash')}</button>`}</div></td></tr>`;
+    const reimbBadge = isReimb
+      ? ` <span class="reimb-tag ${t.reimbursed ? 'is-done' : 'is-pending'}">${t.reimbursed ? 'Đã hoàn' : 'Chờ hoàn'}</span>`
+      : '';
+    const reimbAction = isReimb
+      ? `<button class="btn ghost small reimb-toggle-btn${t.reimbursed ? ' is-done' : ''}" data-action="toggle-reimbursed" data-id="${esc(t.id)}" aria-pressed="${Boolean(t.reimbursed)}" title="${t.reimbursed ? 'Chuyển lại sang chờ hoàn tiền' : 'Đánh dấu đã nhận lại tiền'}">${t.reimbursed ? 'Đã hoàn' : 'Đã nhận lại'}</button>`
+      : '';
+    return `<tr><td><div class="transaction-description"><span class="transaction-icon">${icon(c?.icon)}</span><div><strong class="transaction-title" title="${esc(t.note || c?.name)}">${esc(t.note || c?.name || 'Giao dịch')}</strong><span class="transaction-date">${dateLabel(t.date)}${compact?' · '+esc(walletLabel):''}${reimbBadge}</span></div></div></td><td><span class="category-badge">${esc(c?.name || 'Khác')}</span></td>${compact?'':`<td><span class="account-pill">${esc(walletLabel)}</span></td>`}<td class="amount ${t.type==='income'?'positive':isTransfer?'transfer-amount':''}">${sign}${money(t.amount)}${isTransfer?'<span class="amount-detail">Chuyển giữa ví</span>':''}</td><td><div class="row-actions">${reimbAction}<button class="icon-btn" data-action="edit-transaction" data-id="${esc(t.id)}" aria-label="Sửa ${esc(t.note || c?.name)}">${icon('edit')}</button>${compact?'':`<button class="icon-btn" data-action="delete-transaction" data-id="${esc(t.id)}" aria-label="Xóa ${esc(t.note || c?.name)}">${icon('trash')}</button>`}</div></td></tr>`;
   }).join('');
 }
 
@@ -298,10 +346,28 @@ function renderOverview() {
     <div class="dashboard-grid dashboard-lower"><section class="card"><div class="card-header"><div><h2 class="card-title">Giao dịch gần đây</h2><p class="card-subtitle">Những khoản thu chi trong ${monthLabel(ui.month).toLowerCase()}.</p></div><a class="section-link" href="#transactions">Xem tất cả</a></div>${transactionTable(recent,true)}</section><div class="side-stack"><section class="card"><div class="card-header"><h2 class="card-title">Ngân sách tháng này</h2><a class="section-link" href="#budgets">Chi tiết</a></div><div class="card-body">${budgetItems(m)}</div></section>${goal?`<section class="goal-preview"><div class="goal-preview-heading"><span class="goal-icon" style="--item-color:${goal.color};color:${goal.color}">${icon(goal.icon)}</span><span>Mục tiêu đang theo dõi</span></div><h3>${esc(goal.name)}</h3><div class="goal-progress"><strong>${money(goal.saved)}</strong><span>/ ${money(goal.target)}</span></div>${progress(goal.saved/goal.target*100,goal.color)}<div class="goal-preview-bottom"><span>${percent(goal.saved/goal.target*100)}% mục tiêu</span><a class="section-link" href="#goals">Xem mục tiêu</a></div></section>`:''}</div></div>`;
 }
 
-function renderTransactions() {
+function transactionResultsMarkup() {
   const list=currentTransactions();
   const pages=Math.max(1,Math.ceil(list.length/12));ui.page=Math.min(pages,ui.page);
   const income=list.filter(t=>t.type==='income').reduce((s,t)=>s+t.amount,0),expense=list.filter(t=>t.type==='expense').reduce((s,t)=>s+t.amount,0);
+  const scopedReimb=summarizeReimbursements(list);
+  const allReimb=summarizeReimbursements(state.transactions);
+  const showReimbBadge=scopedReimb.pendingCount>0||allReimb.pendingCount>0||ui.reimbursement==='pending';
+  const badgeCount=ui.reimbursement==='pending'?scopedReimb.pendingCount:(scopedReimb.pendingCount||allReimb.pendingCount);
+  const badgeAmount=ui.reimbursement==='pending'?scopedReimb.pendingAmount:(scopedReimb.pendingCount?scopedReimb.pendingAmount:allReimb.pendingAmount);
+  const badgePrefix=scopedReimb.pendingCount||ui.reimbursement==='pending'?'Chờ hoàn':'Tổng chờ hoàn';
+  return `<div class="summary-strip"><span><strong>${list.length}</strong> giao dịch</span><span>Thu <strong class="positive">${money(income)}</strong></span><span>Chi <strong>${money(expense)}</strong></span><span>Chênh lệch <strong class="${income-expense<0?'negative':'positive'}">${money(income-expense)}</strong></span>${showReimbBadge?`<button type="button" class="reimb-summary-btn${ui.reimbursement==='pending'?' active':''}" data-action="toggle-pending-reimb" aria-pressed="${ui.reimbursement==='pending'}">${badgePrefix} (${badgeCount}): <strong>${money(badgeAmount)}</strong></button>`:''}</div>
+    ${list.length?transactionTable(list.slice((ui.page-1)*12,ui.page*12)):empty('Không tìm thấy giao dịch','Thử thay đổi bộ lọc hoặc thêm giao dịch mới.',addButton())}
+    <div class="pagination"><span>${list.length?`${(ui.page-1)*12+1}–${Math.min(ui.page*12,list.length)} trên ${list.length}`:'0 giao dịch'}</span><div><button class="icon-btn" data-action="page-prev" aria-label="Trang trước" ${ui.page<=1?'disabled':''}>${icon('chevronLeft')}</button><span>Trang ${ui.page} / ${pages}</span><button class="icon-btn" data-action="page-next" aria-label="Trang sau" ${ui.page>=pages?'disabled':''}>${icon('chevron')}</button></div></div>`;
+}
+
+function renderTransactionResults() {
+  const container=$('#transaction-results');
+  if(!container){preserveRender();return;}
+  container.innerHTML=transactionResultsMarkup();
+}
+
+function renderTransactions() {
   const period=ui.customRange?'range':ui.allMonths?'all':'month';
   return `${pageHeader('Giao dịch','Thu nhập, chi tiêu và chuyển tiền giữa các ví.',(period==='month'?monthControl():'')+addButton())}${demoNotice()}
     <section class="card"><div class="toolbar"><div class="search-box">${icon('search')}<input id="transaction-search" type="search" placeholder="Tìm ghi chú, danh mục, ví…" aria-label="Tìm giao dịch" value="${esc(ui.query)}" autocomplete="off"></div><button class="btn secondary" data-action="export-excel">${icon('download')}Xuất Excel</button></div>
@@ -314,18 +380,17 @@ function renderTransactions() {
     </div>
     ${ui.customRange?`<div class="range-fields"><label class="form-group"><span class="form-label">Từ ngày</span><input class="form-control" id="filter-start-date" type="date" min="1900-01-01" max="9999-12-31" value="${ui.startDate}" required></label><label class="form-group"><span class="form-label">Đến ngày</span><input class="form-control" id="filter-end-date" type="date" min="1900-01-01" max="9999-12-31" value="${ui.endDate}" required></label></div>`:''}
     <p class="export-note">${esc(transactionScope())}. Excel gồm toàn bộ kết quả ở mọi trang, tổng theo ngày và tổng cuối kỳ.</p>
-    <div class="summary-strip"><span><strong>${list.length}</strong> giao dịch</span><span>Thu <strong class="positive">${money(income)}</strong></span><span>Chi <strong>${money(expense)}</strong></span><span>Chênh lệch <strong class="${income-expense<0?'negative':'positive'}">${money(income-expense)}</strong></span></div>
-    ${list.length?transactionTable(list.slice((ui.page-1)*12,ui.page*12)):empty('Không tìm thấy giao dịch','Thử thay đổi bộ lọc hoặc thêm giao dịch mới.',addButton())}
-    <div class="pagination"><span>${list.length?`${(ui.page-1)*12+1}–${Math.min(ui.page*12,list.length)} trên ${list.length}`:'0 giao dịch'}</span><div><button class="icon-btn" data-action="page-prev" aria-label="Trang trước" ${ui.page<=1?'disabled':''}>${icon('chevronLeft')}</button><span>Trang ${ui.page} / ${pages}</span><button class="icon-btn" data-action="page-next" aria-label="Trang sau" ${ui.page>=pages?'disabled':''}>${icon('chevron')}</button></div></div></section>`;
+    <div id="transaction-results">${transactionResultsMarkup()}</div></section>`;
 }
 
 function renderBudgets() {
   const m=deriveMonthly(state,ui.month),budgets=state.budgets.filter(b=>b.month===ui.month),total=budgets.reduce((s,b)=>s+b.amount,0);
   const spent=budgets.reduce((s,b)=>s+(m.categoryTotals.find(c=>c.categoryId===b.categoryId)?.amount||0),0);
   const uncovered=m.expense-spent;
+  const totalForecast=total>0?forecastBudgetBurnRate({spent,limit:total,month:ui.month}):null;
   return `${pageHeader('Ngân sách','Hạn mức chi tiêu theo danh mục và tháng.',monthControl()+`<button class="btn primary" data-action="add-budget">${icon('plus')}Thêm ngân sách</button>`)}${demoNotice()}
-  <div class="summary-banner"><span class="summary-banner-icon">${icon('pie')}</span><div><span>Đã dùng trong các danh mục có ngân sách</span><h2>${money(spent)} <small>/ ${money(total)}</small></h2>${uncovered?`<p>Còn ${money(uncovered)} chi tiêu ở các danh mục chưa đặt ngân sách.</p>`:'<p>Theo dõi hạn mức riêng cho từng danh mục trong tháng.</p>'}</div><div class="summary-banner-end"><strong class="${spent>total?'negative':'positive'}">${money(Math.abs(total-spent))}</strong><span>${spent>total?'vượt ngân sách':'còn có thể chi'}</span></div></div>
-  ${budgets.length?`<div class="budget-grid">${budgets.map(b=>{const c=category(b.categoryId),amount=m.categoryTotals.find(x=>x.categoryId===b.categoryId)?.amount||0,p=amount/b.amount*100;return `<article class="card budget-card"><div class="card-header"><span class="transaction-icon" style="--item-color:${c.color};background:${c.color}15;color:${c.color}">${icon(c.icon)}</span><div class="row-actions"><button class="icon-btn" data-action="edit-budget" data-id="${b.id}" aria-label="Sửa ngân sách ${esc(c.name)}">${icon('edit')}</button><button class="icon-btn" data-action="delete-budget" data-id="${b.id}" aria-label="Xóa ngân sách ${esc(c.name)}">${icon('trash')}</button></div></div><div class="card-body"><h2 class="card-title">${esc(c.name)}</h2><div class="budget-card-values"><strong>${money(amount)}</strong><span>/ ${money(b.amount)}</span></div>${progress(p,p>100?'#d65a50':c.color)}<div class="budget-meta"><span class="${p>100?'negative':'positive'}">${p>100?'Vượt':'Còn'} ${money(Math.abs(b.amount-amount))}</span><strong>${percent(p)}%</strong></div></div></article>`;}).join('')}</div>`:`<section class="card">${empty('Chưa đặt ngân sách','Chọn danh mục và hạn mức chi tiêu cho tháng này.',`<button class="btn primary" data-action="add-budget">${icon('plus')}Đặt ngân sách đầu tiên</button>`)}</section>`}`;
+  <div class="summary-banner"><span class="summary-banner-icon">${icon('pie')}</span><div><span>Đã dùng trong các danh mục có ngân sách</span><h2>${money(spent)} <small>/ ${money(total)}</small></h2>${uncovered?`<p>Còn ${money(uncovered)} chi tiêu ở các danh mục chưa đặt ngân sách.</p>`:'<p>Theo dõi hạn mức riêng cho từng danh mục trong tháng.</p>'}${totalForecast?.status==='at-risk'?`<p class="budget-forecast is-risk">${esc(totalForecast.message)} cho tổng hạn mức tháng này.</p>`:''}</div><div class="summary-banner-end"><strong class="${spent>total?'negative':'positive'}">${money(Math.abs(total-spent))}</strong><span>${spent>total?'vượt ngân sách':'còn có thể chi'}</span></div></div>
+  ${budgets.length?`<div class="budget-grid">${budgets.map(b=>{const c=category(b.categoryId),amount=m.categoryTotals.find(x=>x.categoryId===b.categoryId)?.amount||0,p=amount/b.amount*100,forecast=forecastBudgetBurnRate({spent:amount,limit:b.amount,month:ui.month});return `<article class="card budget-card"><div class="card-header"><span class="transaction-icon" style="--item-color:${c.color};background:${c.color}15;color:${c.color}">${icon(c.icon)}</span><div class="row-actions"><button class="icon-btn" data-action="edit-budget" data-id="${b.id}" aria-label="Sửa ngân sách ${esc(c.name)}">${icon('edit')}</button><button class="icon-btn" data-action="delete-budget" data-id="${b.id}" aria-label="Xóa ngân sách ${esc(c.name)}">${icon('trash')}</button></div></div><div class="card-body"><h2 class="card-title">${esc(c.name)}</h2><div class="budget-card-values"><strong>${money(amount)}</strong><span>/ ${money(b.amount)}</span></div>${progress(p,p>100?'#d65a50':c.color)}<div class="budget-meta"><span class="${p>100?'negative':'positive'}">${p>100?'Vượt':'Còn'} ${money(Math.abs(b.amount-amount))}</span><strong>${percent(p)}%</strong></div>${forecast.message?`<p class="budget-forecast${forecast.status==='at-risk'||forecast.status==='exceeded'?' is-risk':''}">${esc(forecast.message)}${forecast.status==='at-risk'&&forecast.dailyRate?` <span class="muted">(~${esc(formatCompact(forecast.dailyRate))}/ngày)</span>`:''}</p>`:''}</div></article>`;}).join('')}</div>`:`<section class="card">${empty('Chưa đặt ngân sách','Chọn danh mục và hạn mức chi tiêu cho tháng này.',`<button class="btn primary" data-action="add-budget">${icon('plus')}Đặt ngân sách đầu tiên</button>`)}</section>`}`;
 }
 
 function renderGoals() {
@@ -339,19 +404,30 @@ function renderWallets() {
   <div class="wallet-grid">${state.accounts.map(a=>`<article class="card wallet-card" style="--wallet-color:${a.color}"><div class="card-header"><span class="goal-icon" style="--item-color:${a.color};color:${a.color};background:${a.color}15">${icon(a.icon)}</span><div class="row-actions"><button class="icon-btn" data-action="edit-wallet" data-id="${a.id}" aria-label="Sửa ví ${esc(a.name)}">${icon('edit')}</button><button class="icon-btn" data-action="delete-wallet" data-id="${a.id}" aria-label="Xóa ví ${esc(a.name)}">${icon('trash')}</button></div></div><div class="card-body"><h2>${esc(a.name)}</h2><div class="wallet-balance">${money(accountBalance(state,a.id))}</div><div class="wallet-info"><span>Số dư ban đầu</span><strong>${money(a.initialBalance)}</strong></div><div class="wallet-info"><span>Giao dịch đã ghi</span><strong>${state.transactions.filter(t=>t.accountId===a.id||t.transferToAccountId===a.id).length}</strong></div><button class="btn secondary" data-action="wallet-transactions" data-id="${a.id}">Xem giao dịch</button></div></article>`).join('')}</div>`;
 }
 
+function trendCard(endMonth) {
+  const trend=deriveMonthlyTrend(state,endMonth,6);
+  const first=trend.months[0]?.month||endMonth,last=trend.months.at(-1)?.month||endMonth;
+  const maxBar=Math.max(1,...trend.months.flatMap(item=>[item.income,item.expense]));
+  const hasData=trend.totalIncome>0||trend.totalExpense>0;
+  const spansYears=first.slice(0,4)!==last.slice(0,4);
+  return `<section class="card trend-card"><div class="card-header"><div><h2 class="card-title">Xu hướng ${trend.months.length} tháng gần nhất</h2><p class="card-subtitle">${monthLabel(first)} – ${monthLabel(last)} · Thu nhập, chi tiêu và tiết kiệm.</p></div></div><div class="card-body">${hasData?`<div class="chart-legend"><span><i class="legend-dot" style="background:var(--chart-income)"></i>Thu nhập</span><span><i class="legend-dot" style="background:var(--chart-expense)"></i>Chi tiêu</span><span class="muted">Dòng dưới: tiết kiệm ròng</span></div><div class="trend-bars" role="img" aria-label="Xu hướng ${trend.months.length} tháng: tổng thu ${money(trend.totalIncome)}, tổng chi ${money(trend.totalExpense)}, tiết kiệm ${money(trend.totalSavings)}">${trend.months.map(item=>{const incPct=item.income>0?Math.max(3,Math.round(item.income/maxBar*100)):0;const expPct=item.expense>0?Math.max(3,Math.round(item.expense/maxBar*100)):0;const shortMonth=`T${Number(item.month.slice(5))}${spansYears?`/${item.month.slice(2,4)}`:''}`;const savSign=item.savings>0?'+':item.savings<0?'−':'';const tip=`${monthLabel(item.month)}: Thu ${formatMoney(item.income)}, chi ${formatMoney(item.expense)}, tiết kiệm ${formatMoney(item.savings)}`;return `<div class="trend-col${item.month===endMonth?' is-current':''}" title="${esc(tip)}"><div class="trend-bar-pair"><span class="trend-bar income" style="height:${incPct}%"></span><span class="trend-bar expense" style="height:${expPct}%"></span></div><span class="trend-month">${shortMonth}</span><span class="trend-savings ${item.savings>0?'positive':item.savings<0?'negative':'muted'}">${item.income||item.expense?`${savSign}${esc(formatCompact(Math.abs(item.savings)))}`:'—'}</span></div>`;}).join('')}</div><div class="trend-summary-strip"><span>Tổng thu <strong class="positive">${money(trend.totalIncome)}</strong></span><span>Tổng chi <strong>${money(trend.totalExpense)}</strong></span><span>Tiết kiệm <strong class="${trend.totalSavings<0?'negative':'positive'}">${money(trend.totalSavings)}</strong></span></div>`:empty('Chưa có dữ liệu 6 tháng','Thêm giao dịch thu chi để xem xu hướng 6 tháng gần nhất.')}</div></section>`;
+}
+
 function renderReports() {
   const m=deriveMonthly(state,ui.month);
   const categories=[...m.categoryTotals].filter(c=>c.amount>0).sort((a,b)=>b.amount-a.amount);
-  return `${pageHeader('Báo cáo','Tổng hợp thu nhập và chi tiêu theo tháng.',monthControl()+`<button class="btn secondary" data-action="export-month">${icon('download')}Xuất Excel tháng</button>`)}${demoNotice()}${stats(m)}<div class="dashboard-grid">${chartCard(m)}<section class="card"><div class="card-header"><h2 class="card-title">Cơ cấu chi tiêu</h2></div><div class="card-body">${categoryChart(m,true)}</div></section></div><section class="card"><div class="card-header"><div><h2 class="card-title">Chi tiết theo danh mục</h2><p class="card-subtitle">${monthLabel(ui.month)} · ${m.transactions.filter(t=>t.type==='expense').length} khoản chi</p></div></div>${categories.length?`<div class="table-wrap"><table class="transaction-table"><thead><tr><th>Danh mục</th><th>Số giao dịch</th><th>Tỷ trọng</th><th class="text-right">Tổng chi tiêu</th></tr></thead><tbody>${categories.map(c=>`<tr><td><div class="transaction-description"><span class="transaction-icon" style="--item-color:${category(c.categoryId).color};color:${category(c.categoryId).color};background:${category(c.categoryId).color}15">${icon(category(c.categoryId).icon)}</span><strong>${esc(category(c.categoryId).name)}</strong></div></td><td>${m.transactions.filter(t=>t.categoryId===c.categoryId).length}</td><td>${percent(c.amount/m.expense*100)}%</td><td class="amount">${money(c.amount)}</td></tr>`).join('')}</tbody></table></div>`:empty('Chưa có chi tiêu trong tháng','Thêm giao dịch hoặc chọn tháng khác để xem báo cáo.')}</section>`;
+  return `${pageHeader('Báo cáo','Tổng hợp thu nhập và chi tiêu theo tháng.',monthControl()+`<button class="btn secondary" data-action="export-month">${icon('download')}Xuất Excel tháng</button>`)}${demoNotice()}${stats(m)}<div class="dashboard-grid">${chartCard(m)}<section class="card"><div class="card-header"><h2 class="card-title">Cơ cấu chi tiêu</h2></div><div class="card-body">${categoryChart(m,true)}</div></section></div>${trendCard(ui.month)}<section class="card"><div class="card-header"><div><h2 class="card-title">Chi tiết theo danh mục</h2><p class="card-subtitle">${monthLabel(ui.month)} · ${m.transactions.filter(t=>t.type==='expense').length} khoản chi</p></div></div>${categories.length?`<div class="table-wrap"><table class="transaction-table"><thead><tr><th>Danh mục</th><th>Số giao dịch</th><th>Tỷ trọng</th><th class="text-right">Tổng chi tiêu</th></tr></thead><tbody>${categories.map(c=>`<tr><td><div class="transaction-description"><span class="transaction-icon" style="--item-color:${category(c.categoryId).color};color:${category(c.categoryId).color};background:${category(c.categoryId).color}15">${icon(category(c.categoryId).icon)}</span><strong>${esc(category(c.categoryId).name)}</strong></div></td><td>${m.transactions.filter(t=>t.categoryId===c.categoryId).length}</td><td>${percent(c.amount/m.expense*100)}%</td><td class="amount">${money(c.amount)}</td></tr>`).join('')}</tbody></table></div>`:empty('Chưa có chi tiêu trong tháng','Thêm giao dịch hoặc chọn tháng khác để xem báo cáo.')}</section>`;
 }
 
 function overviewNotices(monthly) {
   const due=state.recurring.filter(r=>r.active&&r.nextDate<=localDate());
   const watched=state.budgets.filter(b=>b.month===ui.month).map(b=>({...b,spent:monthly.categoryTotals.find(c=>c.categoryId===b.categoryId)?.amount||0}));
   const full=watched.filter(b=>b.spent>=b.amount),near=watched.filter(b=>b.spent>=b.amount*.8&&b.spent<b.amount);
+  const reimb=summarizeReimbursements(state.transactions);
   const lines=[];
   if(due.length) lines.push(`<div class="action-notice">${icon('calendar')}<div><strong>${due.length} khoản định kỳ đến hạn</strong><p>Kiểm tra và ghi vào sổ khi khoản thu hoặc chi đã phát sinh.</p></div><a class="btn secondary small" href="#recurring">Xem các khoản</a></div>`);
   if(full.length||near.length) lines.push(`<div class="action-notice">${icon('info')}<div><strong>${full.length?`${full.length} danh mục đã chạm hoặc vượt ngân sách`:`${near.length} danh mục đã dùng từ 80% ngân sách`}</strong><p>${esc([...full,...near].slice(0,3).map(b=>category(b.categoryId)?.name).join(', '))} · ${monthLabel(ui.month)}</p></div><a class="btn secondary small" href="#budgets">Xem ngân sách</a></div>`);
+  if(reimb.pendingCount) lines.push(`<div class="action-notice">${icon('coins')}<div><strong>${reimb.pendingCount} khoản ứng trước đang chờ hoàn tiền (${money(reimb.pendingAmount)})</strong><p>Theo dõi riêng các khoản chi hộ; không làm thay đổi số dư ví thực tế.</p></div><button class="btn secondary small" data-action="view-pending-reimb">Xem khoản chờ hoàn</button></div>`);
   return lines.length?`<section class="notice-list" aria-label="Khoản cần theo dõi">${lines.join('')}</section>`:'';
 }
 
@@ -512,16 +588,18 @@ async function shareBackup() {
   } catch(error) {if(error?.name!=='AbortError')toast('Chưa chia sẻ được bản sao. Bạn có thể dùng nút Tải bản sao JSON.',true);}
 }
 
-function securityMarkup() {
-  return `<section class="card settings-section" id="security-settings"><div class="card-header"><h2 class="card-title">Mã hóa dữ liệu trên thiết bị</h2></div><div class="card-body">
+function securityMarkup(forceOpen = false) {
+  const open = forceOpen || vault.enabled;
+  return `<details class="card settings-section settings-accordion" id="security-settings" ${open?'open':''}><summary class="settings-accordion-summary"><div><h2 class="card-title">Mã hóa dữ liệu trên thiết bị (nâng cao)</h2><p class="card-subtitle">${vault.enabled?'Đang bật khóa AES-256-GCM trên trình duyệt này.':'Tùy chọn khóa sổ cục bộ bằng mật khẩu riêng (LocalVault).'}</p></div><span class="accordion-chevron" aria-hidden="true">${icon('down')}</span></summary><div class="card-body">
     ${vault.enabled
       ? `<p><strong>Đang bật mã hóa AES-256-GCM.</strong> Sổ chính và lịch sử phục hồi được mã hóa trước khi lưu vào trình duyệt. Bạn cần mật khẩu mỗi khi mở phiên mới.</p><p class="helper-text">Mật khẩu không thể khôi phục nếu quên. Các bản JSON đã tải trước đó vẫn là dữ liệu không mã hóa. File JSON tự cập nhật từ phiên bản này được mã hóa nếu chế độ khóa sổ đang bật; hãy giữ mật khẩu để nhập lại.</p><div class="settings-actions"><button class="btn secondary" data-action="backup-encrypted">Tải bản sao mã hóa</button><button class="btn ghost" data-action="lock-vault">Khóa ứng dụng</button></div>`
       : `<p>Khóa sổ bằng mật khẩu riêng, mã hóa dữ liệu tài chính lưu trong trình duyệt và lịch sử phục hồi. Hãy giữ một bản JSON ở nơi riêng trước khi bật; quên mật khẩu sẽ không giải mã được.</p><div class="form-group"><label for="vault-new-password">Mật khẩu mã hóa (ít nhất 12 ký tự)</label><input id="vault-new-password" class="form-control" type="password" autocomplete="new-password" minlength="12" placeholder="Nhập mật khẩu riêng"></div><div class="form-group"><label for="vault-confirm-password">Nhập lại mật khẩu</label><input id="vault-confirm-password" class="form-control" type="password" autocomplete="new-password" minlength="12" placeholder="Xác nhận mật khẩu"></div><button class="btn primary" data-action="enable-vault">Bật mã hóa sổ</button>`}
-  </div></section>`;
+  </div></details>`;
 }
-function cloudMarkup() {
+function cloudMarkup(forceOpen = false) {
   const c = cloud.status();
-  return `<section class="card settings-section" id="cloud-settings"><div class="card-header"><h2 class="card-title">Sao lưu và đồng bộ qua GitHub</h2></div><div class="card-body" id="cloud-status-content">
+  const open = forceOpen || c.connected || c.remoteChanges;
+  return `<details class="card settings-section settings-accordion" id="cloud-settings" ${open?'open':''}><summary class="settings-accordion-summary"><div><h2 class="card-title">Sao lưu và đồng bộ qua GitHub Gist (cũ / nâng cao)</h2><p class="card-subtitle">${c.connected?(c.remoteChanges?'Có phiên bản mới trên Gist cần xem.':'Đã kết nối Gist mã hóa.'):'Tùy chọn đồng bộ mã hóa bằng mã truy cập GitHub.'}</p></div><span class="accordion-chevron" aria-hidden="true">${icon('down')}</span></summary><div class="card-body" id="cloud-status-content">
     <p>Đồng bộ một <strong>Gist chứa dữ liệu mã hóa</strong>, không đưa giao dịch vào repository Public. Cần bạn cấp quyền Gist bằng mã truy cập GitHub; chỉ lưu mã này bên trong sổ đã khóa.</p>
     ${!vault.enabled ? `<p class="helper-text">Hãy bật mã hóa dữ liệu trên thiết bị ở mục bên trên trước khi kết nối đám mây.</p>`
       : c.connected
@@ -529,11 +607,11 @@ function cloudMarkup() {
            <div class="settings-actions"><button class="btn secondary" data-action="cloud-check">Kiểm tra bản đám mây</button><button class="btn primary" data-action="cloud-pull">Xem & khôi phục bản đám mây</button><button class="btn secondary" data-action="cloud-push" ${c.remoteChanges?'disabled':''}>Sao lưu lên GitHub ngay</button><button class="btn ghost" data-action="cloud-disconnect">Ngắt kết nối</button></div><p class="helper-text">Trên thiết bị khác, bật mã hóa rồi dùng Gist ID ở trên để kết nối. Khi thấy dữ liệu khác nhau, app dừng ghi đè để bạn chọn bản cần giữ.</p>`
         : `<div class="form-group"><label for="cloud-token">Mã truy cập GitHub (quyền Gists: Read and write)</label><input id="cloud-token" type="password" class="form-control" autocomplete="off" spellcheck="false" placeholder="github_pat_…"></div><div class="form-group"><label for="cloud-password">Mật khẩu dành cho bản sao đám mây (ít nhất 12 ký tự)</label><input id="cloud-password" type="password" class="form-control" autocomplete="new-password" minlength="12" placeholder="Không gửi mật khẩu trong chat"></div><div class="form-group"><label for="cloud-gist-id">Gist ID hoặc URL (bỏ trống để tạo mới)</label><input id="cloud-gist-id" class="form-control" autocomplete="off" spellcheck="false" placeholder="Dán ID Gist nếu kết nối thiết bị thứ hai"></div><div class="settings-actions"><button class="btn primary" data-action="cloud-connect">${icon('shield')}Kết nối / tạo bản sao đám mây</button></div><p class="helper-text">Tạo mã có quyền <strong>Gists: Read and write</strong> tại <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">GitHub Personal Access Tokens</a>. Không dùng mật khẩu GitHub. Mã chỉ có hiệu lực với các quyền bạn cấp; Gist không công khai danh sách nhưng ai biết URL vẫn có thể truy cập nội dung mã hóa.</p>`}
     <p class="helper-text">Đồng bộ chạy khi ứng dụng mở và có mạng; không thể đảm bảo hai thiết bị sửa cùng lúc không xung đột. Không chia sẻ mã truy cập/mật khẩu; giữ thêm bản sao JSON độc lập.</p>
-  </div></section>`;
+  </div></details>`;
 }
 function refreshCloudStatus() {
   const panel = $('#cloud-settings');
-  if (panel && !panel.contains(document.activeElement)) panel.outerHTML = cloudMarkup();
+  if (panel && !panel.contains(document.activeElement)) panel.outerHTML = cloudMarkup(Boolean(panel.open));
   const attention = $('#backup-attention'); if (attention) attention.innerHTML = backupAttentionMarkup();
 }
 
@@ -591,8 +669,14 @@ function refreshFirebaseStatus() {
   const f = firebaseSync.status();
   const badge = $('#backup-save-status'); if (badge) badge.innerHTML = saveStatusMarkup();
   const editing = panel?.contains(document.activeElement) && document.activeElement.matches('input, textarea');
-  if (panel && !editing) panel.outerHTML = firebaseMarkup();
-  else {
+  if (panel && !editing) {
+    const configOpen = Boolean(panel.querySelector('.firebase-config')?.open);
+    panel.outerHTML = firebaseMarkup();
+    if (configOpen) {
+      const nextConfig = $('#firebase-settings .firebase-config');
+      if (nextConfig) nextConfig.open = true;
+    }
+  } else {
     const live = $('#firebase-live');
     if (live) live.textContent = f.error || firebaseStatusLabel(f.status);
   }
@@ -601,10 +685,11 @@ function refreshFirebaseStatus() {
 async function firebaseAction(work, message='') {
   if (cloudBusy || savingLedger) {toast('Đang có thao tác khác. Hãy hoàn tất thao tác trước.',true);return;}
   cloudBusy = true;
-  try { await work(); if(message)toast(message); render(); }
+  try { const result = await work(); const notice = typeof result === 'string' ? result : message; if(notice)toast(notice); render(); }
   catch(error) {
     const message = {
       'auth/popup-blocked':'Trình duyệt đã chặn cửa sổ Google. Hãy cho phép cửa sổ bật lên trên trang này rồi thử lại.',
+      'auth/operation-not-supported-in-this-environment':'Trình duyệt này không hỗ trợ cửa sổ bật lên. Hãy mở bằng trình duyệt chuẩn hoặc thử đăng nhập lại.',
       'auth/popup-closed-by-user':'Đã đóng cửa sổ Google. Bạn có thể đăng nhập lại bất cứ lúc nào.',
       'auth/cancelled-popup-request':'Yêu cầu đăng nhập đã được hủy.',
       'auth/unauthorized-domain':'Tên miền của trang chưa được thêm vào danh sách Authorized domains trong Firebase.',
@@ -619,6 +704,26 @@ async function firebaseAction(work, message='') {
     cloudBusy=false;
     if (firebaseSync.status().accountMode && firebaseSync.status().incoming && !firebaseSync.status().conflict) void firebaseSync.check();
   }
+}
+function firebaseLogout() {
+  const f = firebaseSync.status();
+  if (firebaseSync.needsSignOutWarning() || f.dirty || f.conflict) {
+    const reason = f.conflict
+      ? 'Sổ trên thiết bị đang có xung đột chưa xử lý với bản Firebase.'
+      : 'Sổ trên thiết bị còn thay đổi chưa đồng bộ lên Firebase.';
+    confirmModal(
+      'Đăng xuất khi chưa đồng bộ xong?',
+      `<p>${reason}</p><p>Bạn có thể tải bản sao JSON trước khi đăng xuất để tránh mất hoặc quên các thay đổi chưa gửi lên đám mây.</p>`,
+      () => {
+        closeModal(true);
+        void firebaseAction(() => firebaseSync.signOut(), 'Đã đăng xuất Firebase trên thiết bị.');
+      },
+      'Vẫn đăng xuất',
+      true,
+    );
+    return;
+  }
+  void firebaseAction(() => firebaseSync.signOut(), 'Đã đăng xuất Firebase trên thiết bị.');
 }
 function firebaseConfigure() {
   const config = $('#firebase-web-config')?.value || '';
@@ -726,18 +831,21 @@ async function cloudDisconnect() {
 function renderSettings() {
   const recovery = ledger.getRecovery();
   const lastBackup = ledger.lastBackupAt();
+  const backupStatus = backups?.getStatus();
+  const autoBackupOpen = backupNeedsRecovery || Boolean(backupStatus && (backupStatus.mode !== 'off' || backupStatus.fileIssue || backupStatus.downloadIssue || backupStatus.historyIssue));
+  const recoveryOpen = corruptRaw !== null || Boolean(storageIssue);
   return `${pageHeader('Cài đặt & dữ liệu','Thông tin cá nhân, sao lưu và khôi phục sổ.')}
   <div class="settings-grid">
     ${firebaseMarkup()}
-    <section class="card settings-section backup-settings"><div class="card-header"><h2 class="card-title">Sao lưu tự động</h2></div><div class="card-body" id="automatic-backup-content">${autoBackupMarkup()}</div></section>
-    ${renderPwaSettings()}
-    ${securityMarkup()}
-    ${cloudMarkup()}
     <section class="card settings-section"><div class="card-header"><h2 class="card-title">Giao diện</h2></div><div class="card-body"><div class="form-group"><label for="theme-preference">Chế độ hiển thị</label><select id="theme-preference" class="form-control">${[['system','Theo hệ thống'],['light','Sáng'],['dark','Tối']].map(([value,label])=>`<option value="${value}" ${getThemePreference()===value?'selected':''}>${label}</option>`).join('')}</select></div><p class="helper-text">Lựa chọn được nhớ trên trình duyệt này. Bạn cũng có thể đổi nhanh bằng nút ở góc trên.</p></div></section>
     <section class="card settings-section"><div class="card-header"><h2 class="card-title">Thông tin cá nhân</h2></div><form id="profile-form" class="card-body"><div class="form-group"><label for="profile-name">Tên hiển thị</label><input id="profile-name" class="form-control" name="name" value="${esc(profileDraft ?? state.profile.name)}" required maxlength="60"></div><div class="form-group"><label for="currency">Đơn vị tiền tệ</label><input id="currency" class="form-control" value="Việt Nam đồng (VND)" disabled></div><button class="btn primary" type="submit">Lưu thay đổi</button><button class="btn ghost" type="button" data-action="discard-profile-draft">Hủy sửa tên</button></form></section>
     <section class="card settings-section"><div class="card-header"><h2 class="card-title">Sao lưu & khôi phục</h2></div><div class="card-body"><p>Sổ được lưu trên trình duyệt này. Tải bản sao JSON để giữ dữ liệu khi đổi thiết bị, đổi địa chỉ website hoặc xóa dữ liệu duyệt web.</p><div class="backup-status"><span>Lần xuất gần nhất</span><strong>${timestampLabel(lastBackup)}</strong></div><div class="settings-actions"><button class="btn secondary" data-action="backup">${icon('download')}${corruptRaw!==null?'Tải dữ liệu gốc bị lỗi':'Tải bản sao JSON'}</button><button class="btn secondary" data-action="share-backup">${icon('upload')}Lưu / chia sẻ bản sao</button><button class="btn secondary" data-action="import">${icon('upload')}Nhập bản sao JSON</button></div><input id="import-file" type="file" accept=".json,application/json" hidden><p class="helper-text">Nhập bản sao sẽ thay thế sổ hiện tại sau khi xác nhận. Hỗ trợ cả bản sao từ phiên bản cũ.</p>${corruptRaw!==null?`<p class="helper-text">Sổ đang hiển thị có ${state.transactions.length} giao dịch. JSON của sổ này không chứa dữ liệu gốc bị lỗi.</p><button class="btn secondary" data-action="backup-visible">Tải sổ đang hiển thị (JSON)</button>`:''}</div></section>
-    <section class="card settings-section"><div class="card-header"><h2 class="card-title">Bản phục hồi trên thiết bị</h2></div><div class="card-body"><p>App giữ một trạng thái hợp lệ trước lần lưu gần nhất, để khôi phục khi sửa hoặc xóa nhầm.</p>${recovery?`<div class="backup-status"><span>${timestampLabel(recovery.savedAt)}</span><strong>${recovery.state.transactions.length} giao dịch · ${recovery.state.accounts.length} ví</strong></div><div class="settings-actions"><button class="btn secondary" data-action="download-recovery">${icon('download')}Tải bản phục hồi</button><button class="btn secondary" data-action="restore-recovery">Khôi phục trạng thái này</button></div>`:'<p class="helper-text">Chưa có bản phục hồi. App sẽ tạo bản này khi bạn lưu thay đổi.</p>'}<p class="helper-text">Bản này nằm cùng trình duyệt với sổ, nên không thay thế bản sao JSON bạn tải về.</p></div></section>
+    ${renderPwaSettings()}
     <section class="card settings-section"><div class="card-header"><h2 class="card-title">Quản lý sổ</h2></div><div class="card-body"><div class="settings-counts"><div><strong>${state.transactions.length}</strong><span>Giao dịch</span></div><div><strong>${state.accounts.length}</strong><span>Ví</span></div><div><strong>${state.goals.length}</strong><span>Mục tiêu</span></div></div><p class="helper-text">${state.demo?'Sổ đang chứa dữ liệu mẫu.':'Sổ cá nhân.'} ${vault.enabled?'Sổ đang mã hóa tại chỗ.':'Sổ chưa mã hóa.'} Đăng nhập Google để tự lưu thay đổi giữa các thiết bị.</p><div class="settings-actions"><button class="btn danger" data-action="start-fresh">Xóa dữ liệu, tạo sổ mới</button><button class="btn ghost" data-action="load-demo">Nạp dữ liệu mẫu</button></div><p class="helper-text">Money Management · Phiên bản 1.7.1</p></div></section>
+    <details class="card settings-section backup-settings settings-accordion" id="automatic-backup-card" ${autoBackupOpen?'open':''}><summary class="settings-accordion-summary"><div><h2 class="card-title">Sao lưu tự động & lịch sử phục hồi</h2><p class="card-subtitle">Tự cập nhật file JSON, tải tự động và tối đa 30 bản phục hồi trên thiết bị.</p></div><span class="accordion-chevron" aria-hidden="true">${icon('down')}</span></summary><div class="card-body" id="automatic-backup-content">${autoBackupMarkup()}</div></details>
+    <details class="card settings-section settings-accordion" id="recovery-settings" ${recoveryOpen?'open':''}><summary class="settings-accordion-summary"><div><h2 class="card-title">Bản phục hồi nhanh trên thiết bị</h2><p class="card-subtitle">${recovery?`Bản gần nhất: ${timestampLabel(recovery.savedAt)}`:'Tự lưu trạng thái ngay trước lần chỉnh sửa cuối cùng.'}</p></div><span class="accordion-chevron" aria-hidden="true">${icon('down')}</span></summary><div class="card-body"><p>App giữ một trạng thái hợp lệ trước lần lưu gần nhất, để khôi phục khi sửa hoặc xóa nhầm.</p>${recovery?`<div class="backup-status"><span>${timestampLabel(recovery.savedAt)}</span><strong>${recovery.state.transactions.length} giao dịch · ${recovery.state.accounts.length} ví</strong></div><div class="settings-actions"><button class="btn secondary" data-action="download-recovery">${icon('download')}Tải bản phục hồi</button><button class="btn secondary" data-action="restore-recovery">Khôi phục trạng thái này</button></div>`:'<p class="helper-text">Chưa có bản phục hồi. App sẽ tạo bản này khi bạn lưu thay đổi.</p>'}<p class="helper-text">Bản này nằm cùng trình duyệt với sổ, nên không thay thế bản sao JSON bạn tải về.</p></div></details>
+    ${securityMarkup()}
+    ${cloudMarkup()}
   </div>`;
 }
 
@@ -765,8 +873,8 @@ function field(name,label,value='',options={}) {
   return `<div class="form-group ${span?'span-2':''}"><label for="field-${name}">${label}</label><input class="form-control" id="field-${name}" name="${name}" type="${type}" value="${esc(value)}" ${required?'required':''} ${min!==undefined?`min="${min}"`:''} ${max!==undefined?`max="${max}"`:''} ${maxlength?`maxlength="${maxlength}"`:''} ${type==='number'?'step="1" inputmode="numeric"':''}>${helper?`<p class="helper-text">${helper}</p>`:''}</div>`;
 }
 function moneyField(name,label,value='',options={}) {
-  const {min=1,max=1000000000000,helper='Nhập số tiền nguyên, ví dụ 85000 hoặc 85.000.',span=false}=options;
-  return `<div class="form-group ${span?'span-2':''}"><label for="field-${name}">${label}</label><input class="form-control" id="field-${name}" name="${name}" type="text" inputmode="numeric" data-money-input data-min="${min}" data-max="${max}" value="${esc(formatVndInput(value))}" maxlength="32" required autocomplete="off">${helper?`<p class="helper-text">${helper}</p>`:''}</div>`;
+  const {min=1,max=1000000000000,helper='Ví dụ: 85.000, 35k, 1,5tr hoặc 35k+15k.',span=false}=options;
+  return `<div class="form-group ${span?'span-2':''}"><label for="field-${name}">${label}</label><input class="form-control" id="field-${name}" name="${name}" type="text" inputmode="text" data-money-input data-min="${min}" data-max="${max}" value="${esc(formatVndInput(value))}" maxlength="64" required autocomplete="off">${helper?`<p class="helper-text">${helper}</p>`:''}</div>`;
 }
 function validateMoneyInput(input) {
   try { parseVndAmount(input.value,{min:Number(input.dataset.min),max:Number(input.dataset.max)}); input.setCustomValidity(''); return true; }
@@ -799,12 +907,50 @@ function transactionRouting(type, transaction = {}) {
   return `${selectField('categoryId','Danh mục',categories,transaction.categoryId)}${selectField('accountId',type==='income'?'Ví nhận tiền':'Ví thanh toán',wallets,source)}`;
 }
 
+function setTransactionKind(type, draftOverride = null) {
+  const form=$('#transaction-form'); if(!form) return;
+  if (type==='transfer'&&state.accounts.length<2) return;
+  const draft = draftOverride || Object.fromEntries(new FormData(form));
+  form.elements.type.value=type;
+  form.querySelectorAll('[data-action="transaction-kind"]').forEach(b=>{b.classList.toggle('active',b.dataset.type===type);b.setAttribute('aria-pressed',String(b.dataset.type===type));});
+  $('#transaction-routing').innerHTML=transactionRouting(type,draft);
+  const transferNote=$('#transfer-note'); if(transferNote) transferNote.hidden=type!=='transfer';
+  const reimbRow=$('#reimbursable-fields'); if(reimbRow) reimbRow.hidden=type!=='expense';
+}
+
+function applyQuickEntry(raw) {
+  const form=$('#transaction-form'), preview=$('#quick-entry-preview');
+  if(!form||!preview) return;
+  const parsed=parseQuickTransaction(raw,{categories:getCategories(state),accounts:state.accounts});
+  if(!parsed){preview.innerHTML='';return;}
+  if(!parsed.ok){preview.innerHTML=`<span class="muted">${esc(parsed.error)}</span>`;return;}
+  const currentAccountId=form.elements.accountId?.value||state.accounts[0]?.id;
+  const targetAccountId=parsed.accountId||currentAccountId;
+  const targetAccount=account(targetAccountId);
+  const typeLabel=parsed.type==='income'?'Thu nhập':'Chi tiêu';
+  preview.innerHTML=`<span class="quick-pill ${parsed.type==='income'?'is-income':''}">${typeLabel}</span><span class="quick-pill">${money(parsed.amount)}</span>${parsed.categoryName?`<span class="quick-pill">${esc(parsed.categoryName)}</span>`:''}${targetAccount?`<span class="quick-pill">${esc(targetAccount.name)}</span>`:''}`;
+  if(form.elements.type.value!==parsed.type){
+    setTransactionKind(parsed.type,{categoryId:parsed.categoryId,accountId:targetAccountId});
+  } else {
+    if(parsed.categoryId && form.elements.categoryId) form.elements.categoryId.value=parsed.categoryId;
+    if(parsed.accountId && form.elements.accountId) form.elements.accountId.value=parsed.accountId;
+  }
+  const amountInput=$('#field-amount');
+  if(amountInput){amountInput.value=formatVndInput(parsed.amount);amountInput.setCustomValidity('');}
+  const noteInput=$('#field-note');
+  if(noteInput) noteInput.value=parsed.note;
+  formDirty=true;
+}
+
 function transactionModal(id, desiredType='expense') {
   const transaction = state.transactions.find(t => t.id === id);
   const type = transaction?.type || desiredType;
   if (type === 'transfer' && state.accounts.length < 2) { toast('Thêm ít nhất hai ví để ghi nhận chuyển tiền.', true); return; }
   const date = ui.month === monthKey(localDate()) ? localDate() : `${ui.month}-01`;
-  openModal(transaction?'Sửa giao dịch':'Thêm giao dịch',`<form id="transaction-form" data-id="${transaction?.id || ''}"><input type="hidden" name="type" value="${type}"><div class="segmented transaction-type" aria-label="Loại giao dịch">${[['expense','Chi tiêu'],['income','Thu nhập'],['transfer','Chuyển ví']].map(([value,label])=>`<button type="button" data-action="transaction-kind" data-type="${value}" class="${type===value?'active':''}" aria-pressed="${type===value}" ${value==='transfer'&&state.accounts.length<2?'disabled title="Cần ít nhất hai ví"':''}>${label}</button>`).join('')}</div><div class="form-grid">${moneyField('amount','Số tiền (VND)',transaction?.amount || '',{span:true,helper:'Nhập 85000 hoặc 85.000 đều được hiểu là 85.000 ₫.'})}<div id="transaction-routing" class="form-grid span-2">${transactionRouting(type,transaction)}</div><p id="transfer-note" class="helper-text span-2" ${type==='transfer'?'':'hidden'}>Chỉ ghi nhận việc chuyển tiền đã thực hiện. Không tính khoản này vào thu nhập hay chi tiêu.</p>${field('date','Ngày giao dịch',transaction?.date || date,{type:'date',min:'1900-01-01',max:'9999-12-31'})}${field('note','Ghi chú',transaction?.note || '',{required:false,maxlength:2000,helper:'Ví dụ: Ăn trưa, tiền lương hoặc rút tiền mặt.'})}</div>${formFooter(transaction?'Lưu thay đổi':'Lưu giao dịch')}</form>`);
+  const quickEntryHtml = !transaction
+    ? `<div class="quick-entry-box"><label for="quick-entry-input">Ghi nhanh 1 dòng <small>(tùy chọn)</small></label><input class="form-control" id="quick-entry-input" type="text" placeholder="Ví dụ: cà phê 35k · lương 25tr ngân hàng" autocomplete="off"><div id="quick-entry-preview" class="quick-entry-preview" aria-live="polite"></div></div>`
+    : '';
+  openModal(transaction?'Sửa giao dịch':'Thêm giao dịch',`<form id="transaction-form" data-id="${transaction?.id || ''}"><input type="hidden" name="type" value="${type}">${quickEntryHtml}<div class="segmented transaction-type" aria-label="Loại giao dịch">${[['expense','Chi tiêu'],['income','Thu nhập'],['transfer','Chuyển ví']].map(([value,label])=>`<button type="button" data-action="transaction-kind" data-type="${value}" class="${type===value?'active':''}" aria-pressed="${type===value}" ${value==='transfer'&&state.accounts.length<2?'disabled title="Cần ít nhất hai ví"':''}>${label}</button>`).join('')}</div><div class="form-grid">${moneyField('amount','Số tiền (VND)',transaction?.amount || '',{span:true,helper:'Nhập 85.000, 35k, 1,5tr hoặc 35k+15k đều được quy ra số nguyên đồng.'})}<div id="transaction-routing" class="form-grid span-2">${transactionRouting(type,transaction)}</div><p id="transfer-note" class="helper-text span-2" ${type==='transfer'?'':'hidden'}>Chỉ ghi nhận việc chuyển tiền đã thực hiện. Không tính khoản này vào thu nhập hay chi tiêu.</p>${field('date','Ngày giao dịch',transaction?.date || date,{type:'date',min:'1900-01-01',max:'9999-12-31'})}${field('note','Ghi chú',transaction?.note || '',{required:false,maxlength:2000,helper:'Ví dụ: Ăn trưa, tiền lương hoặc rút tiền mặt.'})}<div id="reimbursable-fields" class="form-group span-2 reimb-form-row" ${type==='expense'?'':'hidden'}><label class="checkbox-label"><input type="checkbox" name="reimbursable" id="field-reimbursable" ${transaction?.reimbursable?'checked':''}><span>Ứng trước / Chờ hoàn tiền <small>(theo dõi riêng, không làm sai số dư ví)</small></span></label><label class="checkbox-label" id="reimbursed-toggle-wrap" ${transaction?.reimbursable?'':'hidden'}><input type="checkbox" name="reimbursed" id="field-reimbursed" ${transaction?.reimbursed?'checked':''}><span>Đã nhận lại tiền</span></label></div></div>${formFooter(transaction?'Lưu thay đổi':'Lưu giao dịch')}</form>`);
   requestAnimationFrame(() => $('#field-amount')?.focus());
 }
 
@@ -841,7 +987,37 @@ function removeRecord(kind,id) {
   if(kind==='customCategories'&&(state.transactions.some(t=>t.categoryId===id)||state.budgets.some(b=>b.categoryId===id)||state.recurring.some(r=>r.categoryId===id))){toast('Danh mục đang được sử dụng. Hãy chuyển các giao dịch, ngân sách và khoản định kỳ sang danh mục khác trước khi xóa.',true);return;}
   const names={transactions:'giao dịch',budgets:'ngân sách',goals:'mục tiêu',accounts:'ví',customCategories:'danh mục',recurring:'khoản định kỳ'};
   const label=record.name||record.note||category(record.categoryId)?.name||names[kind];
-  confirmModal(`Xóa ${names[kind]}?`,`<p>Bạn muốn xóa <strong>${esc(label)}</strong>?</p><p>${kind==='transactions'?'Số dư ví, ngân sách và báo cáo sẽ được cập nhật ngay.':'Các giao dịch đã ghi vẫn được giữ.'}</p>`,async()=>{const next=clone();next[kind]=next[kind].filter(x=>x.id!==id);if(await commit(next,{reason:`Xóa ${names[kind]}`})){closeModal();toast(`Đã xóa ${names[kind]}.`);}},'Xóa');
+  const supportsUndo=['transactions','budgets','goals'].includes(kind);
+  confirmModal(`Xóa ${names[kind]}?`,`<p>Bạn muốn xóa <strong>${esc(label)}</strong>?</p><p>${kind==='transactions'?'Số dư ví, ngân sách và báo cáo sẽ được cập nhật ngay.':'Các giao dịch đã ghi vẫn được giữ.'}</p>`,async()=>{
+    const before=clone();
+    const deletedIndex=before[kind].findIndex(x=>x.id===id);
+    const deletedRecord=structuredClone(before[kind][deletedIndex]);
+    const next=clone();
+    next[kind]=next[kind].filter(x=>x.id!==id);
+    if(await commit(next,{reason:`Xóa ${names[kind]}`})){
+      const deletedSeq=commitSeq;
+      const deletedBookEpoch=bookEpoch;
+      const deletedBookPrefix=books.prefix;
+      closeModal();
+      if(supportsUndo){
+        toast(`Đã xóa ${names[kind]}.`,{
+          actionLabel:'Hoàn tác',
+          onAction:async()=>{
+            if(bookEpoch!==deletedBookEpoch||books.prefix!==deletedBookPrefix||(deviceStorage&&!books.isCurrent())){
+              toast('Không thể hoàn tác vì sổ hiện tại đã thay đổi.',true);
+              return;
+            }
+            try {
+              const restored=restoreDeletedRecord(state,{kind,record:deletedRecord,index:deletedIndex,beforeState:before,sameRevision:commitSeq===deletedSeq});
+              if(await commit(restored,{reason:`Hoàn tác xóa ${names[kind]}`})){toast(`Đã khôi phục ${names[kind]}.`);}
+            } catch(error){toast(error.message||'Không thể hoàn tác vì dữ liệu liên quan đã thay đổi.',true);}
+          },
+        });
+      } else {
+        toast(`Đã xóa ${names[kind]}.`);
+      }
+    }
+  },'Xóa');
 }
 
 function download(content,name,type) {
@@ -905,7 +1081,7 @@ function preserveRender() {
   render();
   if(id){const fresh=document.getElementById(id);if(fresh){fresh.focus();if(start!=null&&fresh.setSelectionRange)try{fresh.setSelectionRange(start,end);}catch{}}}
 }
-function resetFilters() { ui.query='';ui.type='all';ui.categoryId='all';ui.accountId='all';ui.allMonths=false;ui.customRange=false;ui.startDate='';ui.endDate='';ui.page=1; }
+function resetFilters() { ui.query='';ui.type='all';ui.categoryId='all';ui.accountId='all';ui.reimbursement='all';ui.allMonths=false;ui.customRange=false;ui.startDate='';ui.endDate='';ui.page=1; }
 function setMenu(open) {
   ui.menu=Boolean(open&&mobileNavigation.matches); render();
   const target=ui.menu?$('.sidebar-close'):$('[data-action="open-menu"]');
@@ -922,14 +1098,17 @@ function handleAction(event) {
       if (window.confirm('Cho phép lưu sổ riêng trong tài khoản Firebase? Các thiết bị đăng nhập cùng tài khoản sẽ mở được sổ mà không cần mật khẩu đám mây cũ.')) void firebaseAction(()=>firebaseSync.enableAccountSync(),'Đã bật tự lưu theo tài khoản.');
     },
     'firebase-configure':firebaseConfigure,
-    'firebase-google':()=>firebaseAction(()=>firebaseSync.signInGoogle(),'Đã đăng nhập bằng Google.'),
+    'firebase-google':()=>firebaseAction(async()=>{
+      const result=await firebaseSync.signInGoogle();
+      return result?.redirected?'Đang chuyển sang trang đăng nhập Google…':'Đã đăng nhập bằng Google.';
+    }),
     'firebase-retry':()=>firebaseAction(()=>firebaseSync.start()),
     'firebase-login':()=>firebaseLogin(false),'firebase-register':()=>firebaseLogin(true),'firebase-reset-password':firebaseResetPassword,
     'firebase-create-cloud':()=>firebaseCloudAction(true),'firebase-connect-cloud':()=>firebaseCloudAction(false),
     'firebase-use-cloud':firebaseUseCloud,'firebase-keep-local':firebaseKeepLocal,
     'firebase-check':()=>firebaseAction(()=>firebaseSync.check(),'Đã kiểm tra Firebase.'),
     'firebase-push':()=>firebaseAction(()=>firebaseSync.localChanged(),'Đã gửi yêu cầu đồng bộ.'),
-    'firebase-logout':()=>firebaseAction(()=>firebaseSync.signOut(),'Đã đăng xuất Firebase trên thiết bị.'),
+    'firebase-logout':firebaseLogout,
     'firebase-disconnect':()=>{
       if(window.confirm('Ngắt liên kết Firebase trên thiết bị này? Sổ Firebase sẽ không bị xóa.'))void firebaseAction(()=>firebaseSync.disconnect());
     },
@@ -947,6 +1126,9 @@ function handleAction(event) {
     'add-recurring':()=>recurringModal(),'edit-recurring':()=>recurringModal(id),'delete-recurring':()=>removeRecord('recurring',id),'post-recurring':()=>postRecurringModal(id),'skip-recurring':()=>skipRecurring(id),
     'toggle-recurring':async()=>{const next=clone(),rule=next.recurring.find(r=>r.id===id);if(!rule)return;rule.active=!rule.active;if(await commit(next))toast(rule.active?'Đã tiếp tục theo dõi khoản định kỳ.':'Đã tạm dừng khoản định kỳ.');},
     'wallet-transactions':()=>{resetFilters();ui.accountId=id;ui.allMonths=true;location.hash='transactions';},
+    'view-pending-reimb':()=>{resetFilters();ui.reimbursement='pending';ui.allMonths=true;location.hash='transactions';if(ui.route==='transactions')render();},
+    'toggle-pending-reimb':()=>{if(ui.reimbursement==='pending'){ui.reimbursement='all';}else{ui.reimbursement='pending';ui.allMonths=true;ui.customRange=false;}ui.page=1;render();},
+    'toggle-reimbursed':async()=>{try{const next=toggleTransactionReimbursed(state,id);const updated=next.transactions.find(t=>t.id===id);if(await commit(next,{reason:updated?.reimbursed?'Đánh dấu đã hoàn tiền':'Chuyển lại chờ hoàn tiền'})){toast(updated?.reimbursed?'Đã đánh dấu đã nhận lại tiền.':'Đã chuyển lại sang chờ hoàn tiền.');}}catch(error){toast(error.message,true);}},
     'page-prev':()=>{ui.page=Math.max(1,ui.page-1);render();},'page-next':()=>{ui.page++;render();},
     'reset-filters':()=>{resetFilters();render();},
     'close-modal':closeModal,'confirm-action':()=>modalAction?.(),'backup':backup,
@@ -968,13 +1150,7 @@ function handleAction(event) {
     'start-fresh':()=>freshBook(false),'load-demo':()=>freshBook(true),
     'export-excel':()=>exportWorkbook(false),'export-month':()=>exportWorkbook(true),
     'transaction-kind':()=>{
-      const type=button.dataset.type,form=$('#transaction-form');
-      if (type==='transfer'&&state.accounts.length<2) return;
-      const draft=Object.fromEntries(new FormData(form));
-      form.elements.type.value=type;
-      form.querySelectorAll('[data-action="transaction-kind"]').forEach(b=>{b.classList.toggle('active',b.dataset.type===type);b.setAttribute('aria-pressed',String(b.dataset.type===type));});
-      $('#transaction-routing').innerHTML=transactionRouting(type,draft);
-      $('#transfer-note').hidden=type!=='transfer';
+      setTransactionKind(button.dataset.type);
       formDirty=true;
     }
   };
@@ -993,11 +1169,13 @@ document.addEventListener('input',event=>{
   if(event.target.closest('.modal form')) formDirty=true;
   if(event.target.id==='profile-name') profileDraft=event.target.value;
   if(event.target.matches('[data-money-input]')&&!event.isComposing)validateMoneyInput(event.target);
-  if(event.target.id==='transaction-search'&&!event.isComposing){ui.query=event.target.value;ui.page=1;preserveRender();}
+  if(event.target.id==='quick-entry-input'&&!event.isComposing)applyQuickEntry(event.target.value);
+  if(event.target.id==='transaction-search'&&!event.isComposing){ui.query=event.target.value;ui.page=1;renderTransactionResults();}
 });
 document.addEventListener('compositionend',event=>{
   if(event.target.matches('[data-money-input]'))validateMoneyInput(event.target);
-  if(event.target.id==='transaction-search'){ui.query=event.target.value;ui.page=1;preserveRender();}
+  if(event.target.id==='quick-entry-input')applyQuickEntry(event.target.value);
+  if(event.target.id==='transaction-search'){ui.query=event.target.value;ui.page=1;renderTransactionResults();}
 });
 document.addEventListener('focusout',event=>{
   if(event.target.matches('[data-money-input]')&&validateMoneyInput(event.target))event.target.value=formatVndInput(event.target.value);
@@ -1014,6 +1192,7 @@ document.addEventListener('change',event=>{
   else if(el.id==='filter-start-date'||el.id==='filter-end-date') {const start=el.id==='filter-start-date'?el.value:ui.startDate,end=el.id==='filter-end-date'?el.value:ui.endDate;if(!isValidDate(start)||!isValidDate(end)||start>end){toast('Ngày bắt đầu phải hợp lệ và không sau ngày kết thúc.',true);render();return;}ui.startDate=start;ui.endDate=end;ui.page=1;render();}
   else if(el.id==='field-type'&&$('#recurring-form')) {const form=$('#recurring-form');$('#recurring-routing').innerHTML=transactionRouting(el.value,Object.fromEntries(new FormData(form)));}
   else if(el.id==='field-accountId' && $('#transaction-form')?.elements.type.value==='transfer'){const form=$('#transaction-form');$('#transaction-routing').innerHTML=transactionRouting('transfer',Object.fromEntries(new FormData(form)));}
+  else if(el.id==='field-reimbursable'){const wrap=$('#reimbursed-toggle-wrap'),done=$('#field-reimbursed');if(wrap)wrap.hidden=!el.checked;if(done&&!el.checked)done.checked=false;}
   else if(el.id==='import-file'){const file=el.files?.[0];el.value='';readImport(file);}
 });
 document.addEventListener('submit',async event=>{
@@ -1044,6 +1223,10 @@ document.addEventListener('submit',async event=>{
     if(form.id==='transaction-form') {
       const record={id:id||uid(),type:data.type,amount:readAmount('amount'),date:data.date,categoryId:data.categoryId,accountId:data.accountId,note:data.note.trim(),createdAt:state.transactions.find(t=>t.id===id)?.createdAt||new Date().toISOString()};
       if(data.type==='transfer') record.transferToAccountId=data.transferToAccountId;
+      if(data.type==='expense' && data.reimbursable==='on') {
+        record.reimbursable=true;
+        record.reimbursed=data.reimbursed==='on';
+      }
       if(id) next.transactions=next.transactions.map(t=>t.id===id?record:t);else next.transactions.push(record);
       message=id?'Đã cập nhật giao dịch.':'Đã lưu giao dịch mới.';
     }

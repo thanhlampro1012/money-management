@@ -280,6 +280,7 @@ export function validateState(input) {
   const transactions = collection(input.transactions, 'Danh sách giao dịch', 50_000).map(item => {
     const keys = ['id', 'type', 'amount', 'date', 'categoryId', 'accountId', 'note', 'createdAt'];
     if (input.version >= 2) keys.push('transferToAccountId');
+    if (input.version >= 3) keys.push('reimbursable', 'reimbursed');
     object(item, 'Giao dịch', keys);
     if (!['income', 'expense', ...(input.version >= 2 ? ['transfer'] : [])].includes(item.type)) fail('Loại giao dịch không hợp lệ.');
     if (!isValidDate(item.date)) fail('Ngày giao dịch không hợp lệ.');
@@ -291,8 +292,20 @@ export function validateState(input) {
     } else if (Object.hasOwn(item, 'transferToAccountId')) {
       fail('Chỉ giao dịch chuyển giữa ví mới có ví nhận.');
     }
+    const hasReimbursable = Object.hasOwn(item, 'reimbursable');
+    const hasReimbursed = Object.hasOwn(item, 'reimbursed');
+    if (hasReimbursable || hasReimbursed) {
+      if (item.type !== 'expense') fail('Chỉ giao dịch chi tiêu mới có cờ ứng trước / hoàn tiền.');
+      if (hasReimbursable && typeof item.reimbursable !== 'boolean') fail('Trạng thái ứng trước không hợp lệ.');
+      if (hasReimbursed && typeof item.reimbursed !== 'boolean') fail('Trạng thái hoàn tiền không hợp lệ.');
+      if (item.reimbursed === true && item.reimbursable !== true) fail('Giao dịch đã hoàn tiền phải được đánh dấu ứng trước.');
+    }
     const record = { id: identifier(item.id, 'Mã giao dịch'), type: item.type, amount: amount(item.amount, 'Số tiền giao dịch', 1), date: item.date, categoryId: item.categoryId, accountId: item.accountId, note: string(item.note, 'Ghi chú', 2000, true), createdAt: timestamp(item.createdAt) };
     if (item.type === 'transfer') record.transferToAccountId = item.transferToAccountId;
+    if (item.type === 'expense' && item.reimbursable === true) {
+      record.reimbursable = true;
+      record.reimbursed = Boolean(item.reimbursed);
+    }
     return record;
   });
   uniqueIds(transactions, 'Danh sách giao dịch');
@@ -425,7 +438,7 @@ function normalizeSearch(value) {
 function activeFilter(value) { return Boolean(value && value !== 'all'); }
 
 export function filterTransactions(state, filters = {}) {
-  const { month, type, categoryId, accountId, query, startDate, endDate } = filters;
+  const { month, type, categoryId, accountId, query, startDate, endDate, reimbursement } = filters;
   const hasStart = startDate !== undefined && startDate !== null && startDate !== '';
   const hasEnd = endDate !== undefined && endDate !== null && endDate !== '';
   if ((hasStart && !isValidDate(startDate)) || (hasEnd && !isValidDate(endDate))) fail('Khoảng ngày lọc không hợp lệ.');
@@ -440,9 +453,17 @@ export function filterTransactions(state, filters = {}) {
     if (activeFilter(type) && transaction.type !== type) return false;
     if (activeFilter(categoryId) && transaction.categoryId !== categoryId) return false;
     if (activeFilter(accountId) && transaction.accountId !== accountId && !(transaction.type === 'transfer' && transaction.transferToAccountId === accountId)) return false;
+    if (activeFilter(reimbursement)) {
+      if (transaction.type !== 'expense' || !transaction.reimbursable) return false;
+      if (reimbursement === 'pending' && transaction.reimbursed) return false;
+      if (reimbursement === 'reimbursed' && !transaction.reimbursed) return false;
+    }
     if (!search) return true;
     const typeLabel = { income: 'Thu nhập', expense: 'Chi tiêu', transfer: 'Chuyển giữa ví' }[transaction.type];
-    const text = [transaction.note, categories.get(transaction.categoryId)?.name, accounts.get(transaction.accountId), transaction.type === 'transfer' ? accounts.get(transaction.transferToAccountId) : '', transaction.amount, transaction.date, typeLabel].join(' ');
+    const reimbLabel = transaction.type === 'expense' && transaction.reimbursable
+      ? (transaction.reimbursed ? 'Ứng trước Đã hoàn tiền Đã nhận lại' : 'Ứng trước Chờ hoàn tiền')
+      : '';
+    const text = [transaction.note, categories.get(transaction.categoryId)?.name, accounts.get(transaction.accountId), transaction.type === 'transfer' ? accounts.get(transaction.transferToAccountId) : '', transaction.amount, transaction.date, typeLabel, reimbLabel].join(' ');
     return normalizeSearch(text).includes(search);
   }).sort((a, b) => b.date.localeCompare(a.date) || new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime() || b.id.localeCompare(a.id));
 }
@@ -515,4 +536,152 @@ export function makeCSV(transactions, state) {
     rows.push([transaction.date, typeLabel, categories.get(transaction.categoryId)?.name || transaction.categoryId, accounts.get(transaction.accountId) || transaction.accountId, destination, transaction.note, transaction.type === 'expense' ? -transaction.amount : transaction.amount]);
   }
   return '\ufeff' + rows.map(row => row.map(csvCell).join(',')).join('\r\n') + '\r\n';
+}
+
+/** X-axis tick indices for the daily flow chart. Skips index 24 on short months
+ * (e.g. 28-day February) so the penultimate label does not overlap the month end. */
+export function chartTickIndices(dayCount) {
+  if (!Number.isInteger(dayCount) || dayCount < 1) return [];
+  const last = dayCount - 1;
+  return [0, 4, 9, 14, 19, 24, last].filter((v, i, a) => {
+    if (v >= dayCount || a.indexOf(v) !== i) return false;
+    if (v === 24 && last - 24 < 4) return false;
+    return true;
+  });
+}
+
+/** Multi-month Income / Expense / Savings trend ending at endMonth (default 6 months).
+ * Transfers are excluded so real external cashflow matches monthly reports. */
+export function deriveMonthlyTrend(state, endMonth, count = 6) {
+  if (!validMonth(endMonth)) fail('Tháng không hợp lệ.');
+  if (!Number.isInteger(count) || count < 1 || count > 24) fail('Số tháng xu hướng phải từ 1 đến 24.');
+  const [endYear, endNum] = endMonth.split('-').map(Number);
+  const maxOffset = Math.min(count - 1, (endYear - 1900) * 12 + (endNum - 1));
+  const months = [];
+  const byMonth = new Map();
+  for (let offset = -maxOffset; offset <= 0; offset++) {
+    const key = shiftMonth(endMonth, offset);
+    const entry = { month: key, income: 0, expense: 0, savings: 0, savingsRate: 0 };
+    months.push(entry);
+    byMonth.set(key, entry);
+  }
+  for (const transaction of state.transactions) {
+    if (transaction.type === 'transfer') continue;
+    const entry = byMonth.get(transaction.date.slice(0, 7));
+    if (!entry) continue;
+    if (transaction.type === 'income') entry.income = safeAdd(entry.income, transaction.amount);
+    else if (transaction.type === 'expense') entry.expense = safeAdd(entry.expense, transaction.amount);
+  }
+  let totalIncome = 0, totalExpense = 0, maxAmount = 0;
+  for (const entry of months) {
+    entry.savings = safeAdd(entry.income, -entry.expense);
+    entry.savingsRate = entry.income > 0 ? (entry.savings / entry.income) * 100 : 0;
+    totalIncome = safeAdd(totalIncome, entry.income);
+    totalExpense = safeAdd(totalExpense, entry.expense);
+    maxAmount = Math.max(maxAmount, entry.income, entry.expense, Math.abs(entry.savings));
+  }
+  const totalSavings = safeAdd(totalIncome, -totalExpense);
+  return {
+    months,
+    totalIncome,
+    totalExpense,
+    totalSavings,
+    averageIncome: Math.round(totalIncome / months.length),
+    averageExpense: Math.round(totalExpense / months.length),
+    maxAmount,
+  };
+}
+
+/** Forecast when a monthly budget may hit its ceiling at the current daily burn rate. */
+export function forecastBudgetBurnRate({ spent, limit, month, today = localDate() }) {
+  if (!validMonth(month)) fail('Tháng ngân sách không hợp lệ.');
+  if (!isValidDate(today)) fail('Ngày hiện tại không hợp lệ.');
+  if (!Number.isSafeInteger(spent) || spent < 0) fail('Số tiền đã chi không hợp lệ.');
+  if (!Number.isSafeInteger(limit) || limit <= 0) fail('Hạn mức ngân sách không hợp lệ.');
+  const totalDays = daysInMonth(month);
+  const currentMonth = monthKey(today);
+  if (month > currentMonth) {
+    return { status: 'upcoming', elapsedDays: 0, totalDays, dailyRate: 0, projectedSpent: spent, hitDay: null, safeDailyBudget: Math.floor(limit / totalDays), message: '' };
+  }
+  if (month < currentMonth) {
+    return { status: 'completed', elapsedDays: totalDays, totalDays, dailyRate: Math.round(spent / totalDays), projectedSpent: spent, hitDay: null, safeDailyBudget: 0, message: '' };
+  }
+  const elapsedDays = Number(today.slice(8));
+  const remainingDays = Math.max(0, totalDays - elapsedDays);
+  const dailyRateExact = spent / elapsedDays;
+  const dailyRate = Math.round(dailyRateExact);
+  const projectedSpent = Math.round(dailyRateExact * totalDays);
+  const safeDailyBudget = remainingDays > 0 ? Math.max(0, Math.floor((limit - spent) / remainingDays)) : Math.max(0, limit - spent);
+  if (spent >= limit) {
+    return { status: 'exceeded', elapsedDays, totalDays, dailyRate, projectedSpent, hitDay: elapsedDays, safeDailyBudget: 0, message: 'Đã chạm hoặc vượt hạn mức ngân sách tháng này.' };
+  }
+  if (spent === 0) {
+    return { status: 'no-spend', elapsedDays, totalDays, dailyRate: 0, projectedSpent: 0, hitDay: null, safeDailyBudget, message: '' };
+  }
+  if (elapsedDays < 3) {
+    return { status: 'early', elapsedDays, totalDays, dailyRate, projectedSpent, hitDay: null, safeDailyBudget, message: '' };
+  }
+  const exactHitDay = limit / dailyRateExact;
+  if (exactHitDay <= totalDays) {
+    const hitDay = Math.min(totalDays, Math.max(elapsedDays, Math.ceil(exactHitDay)));
+    return {
+      status: 'at-risk',
+      elapsedDays,
+      totalDays,
+      dailyRate,
+      projectedSpent,
+      hitDay,
+      safeDailyBudget,
+      message: `Với nhịp chi hiện tại, có thể chạm trần khoảng ngày ${hitDay}`,
+    };
+  }
+  return {
+    status: 'on-track',
+    elapsedDays,
+    totalDays,
+    dailyRate,
+    projectedSpent,
+    hitDay: null,
+    safeDailyBudget,
+    message: `Nhịp chi ổn định · Dự kiến hết tháng khoảng ${formatCompact(projectedSpent)} đ`,
+  };
+}
+
+/** Summarize lightweight reimbursable tracking flags without changing wallet balances or cashflow. */
+export function summarizeReimbursements(transactions) {
+  let pendingCount = 0, pendingAmount = 0, reimbursedCount = 0, reimbursedAmount = 0;
+  for (const transaction of transactions) {
+    if (transaction.type !== 'expense' || !transaction.reimbursable) continue;
+    if (transaction.reimbursed) {
+      reimbursedCount++;
+      reimbursedAmount = safeAdd(reimbursedAmount, transaction.amount);
+    } else {
+      pendingCount++;
+      pendingAmount = safeAdd(pendingAmount, transaction.amount);
+    }
+  }
+  return { pendingCount, pendingAmount, reimbursedCount, reimbursedAmount };
+}
+
+/** Toggle the reimbursed flag on a reimbursable expense transaction. */
+export function toggleTransactionReimbursed(state, transactionId) {
+  const next = validateState(state);
+  const record = next.transactions.find(item => item.id === transactionId);
+  if (!record) fail('Không tìm thấy giao dịch.');
+  if (record.type !== 'expense' || !record.reimbursable) fail('Giao dịch này chưa được đánh dấu ứng trước / chờ hoàn tiền.');
+  record.reimbursed = !record.reimbursed;
+  return validateState(next);
+}
+
+/** Restore a deleted transaction, budget, or goal cleanly for 1-click Undo. */
+export function restoreDeletedRecord(currentState, { kind, record, index = 0, beforeState = null, sameRevision = false }) {
+  if (!['transactions', 'budgets', 'goals'].includes(kind)) fail('Không hỗ trợ hoàn tác mục này.');
+  if (sameRevision && beforeState) return validateState(beforeState);
+  const next = validateState(currentState);
+  if (!record || typeof record !== 'object') fail('Không còn dữ liệu để hoàn tác.');
+  if (!next[kind].some(item => item.id === record.id)) {
+    const position = Math.min(Math.max(0, Number.isInteger(index) ? index : next[kind].length), next[kind].length);
+    next[kind].splice(position, 0, structuredClone(record));
+  }
+  return validateState(next);
 }

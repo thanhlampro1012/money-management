@@ -5,6 +5,8 @@ import {
   daysInMonth, isValidDate, validateState, deriveMonthly, accountBalance,
   allTimeBalance, filterTransactions, makeCSV, uid, getCategories,
   advanceRecurringDate, createRecurringTransaction, skipRecurringOccurrence,
+  chartTickIndices, deriveMonthlyTrend, forecastBudgetBurnRate,
+  summarizeReimbursements, toggleTransactionReimbursed, restoreDeletedRecord,
 } from '../dist/finance.js';
 
 function fixture() {
@@ -505,4 +507,142 @@ test('inclusive date ranges override the month and combine with other transactio
   assert.equal(filterTransactions(state, { month: '2026-11', startDate: '', endDate: '' }).length, 4);
   assert.throws(() => filterTransactions(state, { startDate: '2026-02-30' }), /không hợp lệ/);
   assert.throws(() => filterTransactions(state, { startDate: '2026-11-03', endDate: '2026-11-02' }), /Ngày bắt đầu/);
+});
+
+test('chartTickIndices avoids X-axis tick overlap in short 28-day months while keeping normal months intact', () => {
+  assert.deepEqual(chartTickIndices(28), [0, 4, 9, 14, 19, 27]);
+  assert.deepEqual(chartTickIndices(29), [0, 4, 9, 14, 19, 24, 28]);
+  assert.deepEqual(chartTickIndices(30), [0, 4, 9, 14, 19, 24, 29]);
+  assert.deepEqual(chartTickIndices(31), [0, 4, 9, 14, 19, 24, 30]);
+});
+
+test('deriveMonthlyTrend aggregates 6-month income, expense and savings across year boundaries without counting transfers', () => {
+  const state = createEmptyState('2026-02-15');
+  state.accounts.push({ id: 'bank', name: 'Ngân hàng', initialBalance: 0, color: '#13705c', icon: 'bank' });
+  state.transactions = [
+    { id: 't1', type: 'income', amount: 20_000_000, date: '2025-09-05', categoryId: 'salary', accountId: 'bank', note: '', createdAt: '2025-09-05T08:00:00.000Z' },
+    { id: 't2', type: 'expense', amount: 8_000_000, date: '2025-09-10', categoryId: 'housing', accountId: 'bank', note: '', createdAt: '2025-09-10T08:00:00.000Z' },
+    { id: 't3', type: 'expense', amount: 3_000_000, date: '2025-12-20', categoryId: 'shopping', accountId: 'cash', note: '', createdAt: '2025-12-20T08:00:00.000Z' },
+    { id: 't4', type: 'income', amount: 25_000_000, date: '2026-02-01', categoryId: 'salary', accountId: 'bank', note: '', createdAt: '2026-02-01T08:00:00.000Z' },
+    { id: 't5', type: 'expense', amount: 10_000_000, date: '2026-02-10', categoryId: 'food', accountId: 'cash', note: '', createdAt: '2026-02-10T08:00:00.000Z' },
+    transfer({ id: 't6', date: '2026-02-11', amount: 5_000_000 }),
+  ];
+  const trend = deriveMonthlyTrend(validateState(state), '2026-02', 6);
+  assert.deepEqual(trend.months.map(m => m.month), ['2025-09', '2025-10', '2025-11', '2025-12', '2026-01', '2026-02']);
+  assert.equal(trend.months[0].savings, 12_000_000);
+  assert.equal(trend.months[3].savings, -3_000_000);
+  assert.equal(trend.months[5].income, 25_000_000);
+  assert.equal(trend.months[5].expense, 10_000_000);
+  assert.equal(trend.months[5].savings, 15_000_000);
+  assert.equal(trend.totalIncome, 45_000_000);
+  assert.equal(trend.totalExpense, 21_000_000);
+  assert.equal(trend.totalSavings, 24_000_000);
+
+  const clamped = deriveMonthlyTrend(state, '1900-02', 6);
+  assert.deepEqual(clamped.months.map(m => m.month), ['1900-01', '1900-02']);
+});
+
+test('forecastBudgetBurnRate predicts ceiling hit day accurately and handles boundary months', () => {
+  const atRisk = forecastBudgetBurnRate({ spent: 1_500_000, limit: 3_000_000, month: '2026-11', today: '2026-11-10' });
+  assert.equal(atRisk.status, 'at-risk');
+  assert.equal(atRisk.dailyRate, 150_000);
+  assert.equal(atRisk.hitDay, 20);
+  assert.match(atRisk.message, /Với nhịp chi hiện tại, có thể chạm trần khoảng ngày 20/);
+
+  const onTrack = forecastBudgetBurnRate({ spent: 500_000, limit: 3_000_000, month: '2026-11', today: '2026-11-10' });
+  assert.equal(onTrack.status, 'on-track');
+  assert.equal(onTrack.hitDay, null);
+  assert.equal(onTrack.projectedSpent, 1_500_000);
+
+  const exceeded = forecastBudgetBurnRate({ spent: 3_200_000, limit: 3_000_000, month: '2026-11', today: '2026-11-10' });
+  assert.equal(exceeded.status, 'exceeded');
+
+  const noSpend = forecastBudgetBurnRate({ spent: 0, limit: 3_000_000, month: '2026-11', today: '2026-11-10' });
+  assert.equal(noSpend.status, 'no-spend');
+  assert.equal(noSpend.message, '');
+
+  assert.equal(forecastBudgetBurnRate({ spent: 1_000_000, limit: 3_000_000, month: '2026-10', today: '2026-11-10' }).status, 'completed');
+  assert.equal(forecastBudgetBurnRate({ spent: 0, limit: 3_000_000, month: '2026-12', today: '2026-11-10' }).status, 'upcoming');
+});
+
+test('reimbursable expense flag preserves v3 compatibility, wallet balances and cashflow while tracking pending reimbursements', () => {
+  const base = validateState(fixture());
+  // Existing normal v3 records keep exact shape without extra keys.
+  assert.equal(Object.hasOwn(base.transactions[1], 'reimbursable'), false);
+  assert.equal(Object.hasOwn(base.transactions[1], 'reimbursed'), false);
+
+  const withReimb = structuredClone(base);
+  withReimb.transactions.push({
+    id: 'advance1', type: 'expense', amount: 450_000, date: '2026-11-05',
+    categoryId: 'food', accountId: 'bank', note: 'Đặt cơm hộ team',
+    createdAt: '2026-11-05T05:00:00.000Z', reimbursable: true, reimbursed: false,
+  });
+  const validated = validateState(withReimb);
+  assert.deepEqual(validateState(JSON.parse(JSON.stringify(validated))), validated);
+
+  const bankBefore = accountBalance(validated, 'bank');
+  const totalBefore = allTimeBalance(validated);
+  const monthlyBefore = deriveMonthly(validated, '2026-11');
+  assert.deepEqual(summarizeReimbursements(validated.transactions), {
+    pendingCount: 1, pendingAmount: 450_000, reimbursedCount: 0, reimbursedAmount: 0,
+  });
+  assert.deepEqual(filterTransactions(validated, { reimbursement: 'pending' }).map(t => t.id), ['advance1']);
+  assert.deepEqual(filterTransactions(validated, { query: 'cho hoan' }).map(t => t.id), ['advance1']);
+
+  const toggled = toggleTransactionReimbursed(validated, 'advance1');
+  assert.equal(toggled.transactions.find(t => t.id === 'advance1').reimbursed, true);
+  assert.deepEqual(summarizeReimbursements(toggled.transactions), {
+    pendingCount: 0, pendingAmount: 0, reimbursedCount: 1, reimbursedAmount: 450_000,
+  });
+  // Real wallet balance and monthly cashflow remain completely untouched!
+  assert.equal(accountBalance(toggled, 'bank'), bankBefore);
+  assert.equal(allTimeBalance(toggled), totalBefore);
+  assert.equal(deriveMonthly(toggled, '2026-11').expense, monthlyBefore.expense);
+  assert.equal(deriveMonthly(toggled, '2026-11').net, monthlyBefore.net);
+
+  // Invalid reimbursable states are strictly rejected.
+  const onIncome = structuredClone(base);
+  onIncome.transactions[0].reimbursable = true;
+  assert.throws(() => validateState(onIncome), /chi tiêu/);
+
+  const orphanReimbursed = structuredClone(base);
+  orphanReimbursed.transactions[1].reimbursed = true;
+  assert.throws(() => validateState(orphanReimbursed), /ứng trước/);
+
+  const onV2 = structuredClone(base);
+  onV2.version = 2;
+  onV2.transactions[1].reimbursable = true;
+  assert.throws(() => validateState(onV2));
+});
+
+test('restoreDeletedRecord supports clean snapshot undo and post-edit re-insertion for transactions, budgets and goals', () => {
+  const base = createDemoState('2026-11-26');
+  const deletedTx = base.transactions[2];
+  const afterDelete = structuredClone(base);
+  afterDelete.transactions = afterDelete.transactions.filter(t => t.id !== deletedTx.id);
+
+  // Same revision restores exact snapshot.
+  const exact = restoreDeletedRecord(afterDelete, {
+    kind: 'transactions', record: deletedTx, index: 2, beforeState: base, sameRevision: true,
+  });
+  assert.deepEqual(exact, base);
+
+  // Diverged revision preserves the newer edit while restoring the deleted record.
+  const withNewerEdit = structuredClone(afterDelete);
+  withNewerEdit.profile.name = 'Đã sửa tên';
+  const merged = restoreDeletedRecord(withNewerEdit, {
+    kind: 'transactions', record: deletedTx, index: 2, beforeState: base, sameRevision: false,
+  });
+  assert.equal(merged.profile.name, 'Đã sửa tên');
+  assert.equal(merged.transactions[2].id, deletedTx.id);
+  assert.equal(merged.transactions.length, base.transactions.length);
+
+  // Works for budgets and goals too.
+  const deletedGoal = base.goals[0];
+  const withoutGoal = structuredClone(base);
+  withoutGoal.goals = withoutGoal.goals.filter(g => g.id !== deletedGoal.id);
+  const restoredGoal = restoreDeletedRecord(withoutGoal, {
+    kind: 'goals', record: deletedGoal, index: 0, beforeState: base, sameRevision: true,
+  });
+  assert.deepEqual(restoredGoal.goals, base.goals);
 });

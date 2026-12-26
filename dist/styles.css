@@ -772,3 +772,72 @@ textarea.form-control { resize: vertical; min-height: 90px; }
   #firebase-settings .settings-actions .btn { flex: 1 1 100%; justify-content: center; }
   #firebase-settings .firebase-config textarea { font-size: 14px; }
 }
+
+/* Toast undo action. */
+.toast-action { margin-left: auto; min-height: 30px; padding: 4px 10px; color: var(--primary); border: 1px solid var(--success-border); background: var(--surface); font-weight: 600; }
+.toast-action:hover { background: var(--hover-bg); }
+.toast.error .toast-action { color: var(--danger-text); border-color: var(--danger-border); }
+
+/* Collapsible advanced settings cards matching existing card chrome. */
+.settings-accordion { padding: 0; }
+.settings-accordion-summary { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 20px 24px; cursor: pointer; list-style: none; }
+.settings-accordion-summary::-webkit-details-marker { display: none; }
+.settings-accordion-summary:hover { background: var(--surface-3); }
+.settings-accordion-summary > div { min-width: 0; }
+.settings-accordion[open] > .settings-accordion-summary { padding-bottom: 16px; border-bottom: 1px solid var(--border-soft); margin-bottom: 18px; }
+.settings-accordion:not([open]) > .card-body { display: none; }
+.accordion-chevron { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; color: var(--muted); transition: transform .15s ease; }
+.settings-accordion[open] > .settings-accordion-summary .accordion-chevron { transform: rotate(180deg); }
+
+/* Optional 1-line quick entry inside Add Transaction modal. */
+.quick-entry-box { padding: 14px 16px; margin-bottom: 18px; border: 1px solid var(--border); border-radius: 9px; background: var(--surface-3); }
+.quick-entry-box label { display: block; margin-bottom: 7px; color: var(--heading); font-size: .8125rem; font-weight: 600; }
+.quick-entry-box label small { color: var(--muted); font-weight: 400; }
+.quick-entry-preview { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 9px; font-size: .75rem; }
+.quick-entry-preview:empty { display: none; }
+.quick-pill { display: inline-flex; align-items: center; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--heading); font-weight: 550; font-variant-numeric: tabular-nums; }
+.quick-pill.is-income { color: var(--primary); border-color: var(--success-border); background: var(--success-bg); }
+
+/* 6-month trend summary card in Reports. */
+.trend-card { margin-top: 22px; }
+.trend-card + .card { margin-top: 22px; }
+.trend-bars { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 12px; align-items: end; padding: 14px 6px 6px; border-top: 1px solid var(--border-soft); border-bottom: 1px solid var(--border-soft); }
+.trend-col { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 0; padding: 6px 4px; border-radius: 7px; }
+.trend-col.is-current { background: var(--surface-2); }
+.trend-bar-pair { display: flex; align-items: flex-end; justify-content: center; gap: 5px; width: 100%; height: 112px; }
+.trend-bar { width: 14px; max-width: 40%; border-radius: 4px 4px 0 0; min-height: 0; transition: height .2s ease; }
+.trend-bar.income { background: var(--chart-income); }
+.trend-bar.expense { background: var(--chart-expense); }
+.trend-month { color: var(--text); font-size: .75rem; font-weight: 600; white-space: nowrap; }
+.trend-savings { font-size: .75rem; font-weight: 550; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.trend-summary-strip { display: flex; flex-wrap: wrap; align-items: center; gap: 10px 24px; margin-top: 14px; color: var(--muted); font-size: .8125rem; }
+.trend-summary-strip strong { color: var(--heading); font-variant-numeric: tabular-nums; }
+
+/* Budget burn-rate forecast line. */
+.budget-forecast { margin-top: 10px; padding-top: 9px; border-top: 1px solid var(--border-soft); color: var(--muted); font-size: .75rem; line-height: 1.55; }
+.budget-forecast.is-risk { color: var(--warning-text); font-weight: 550; }
+.summary-banner .budget-forecast { margin-top: 8px; padding-top: 0; border-top: 0; }
+
+/* Lightweight reimbursable expense tags & 1-click toggle. */
+.reimb-form-row { padding-top: 4px; border-top: 1px solid var(--border-soft); gap: 4px; }
+.reimb-form-row .checkbox-label { min-height: 34px; }
+.reimb-form-row small { color: var(--subtle); }
+.reimb-tag { display: inline-flex; align-items: center; padding: 1px 6px; margin-left: 4px; border-radius: 4px; font-size: .7rem; font-weight: 600; vertical-align: middle; }
+.reimb-tag.is-pending { color: var(--warning-text); background: var(--warning-bg); border: 1px solid var(--warning-border); }
+.reimb-tag.is-done { color: var(--success-text); background: var(--success-bg); border: 1px solid var(--success-border); }
+.reimb-toggle-btn { min-height: 28px; padding: 4px 8px; font-size: .75rem; border: 1px solid var(--control-border); color: var(--text); }
+.reimb-toggle-btn.is-done { color: var(--success-text); border-color: var(--success-border); background: var(--success-bg); }
+.reimb-summary-btn { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; padding: 4px 10px; border: 1px solid var(--warning-border); border-radius: 999px; color: var(--warning-text); background: var(--warning-bg); font-size: .75rem; line-height: 1.4; }
+.reimb-summary-btn strong { color: inherit; font-size: .75rem; font-variant-numeric: tabular-nums; }
+.reimb-summary-btn.active { border-color: var(--primary); color: var(--nav-active-text); background: var(--nav-active-bg); }
+
+@media (max-width: 600px) {
+  .settings-accordion-summary { padding: 18px; }
+  .trend-card { margin-top: 18px; }
+  .trend-card + .card { margin-top: 18px; }
+  .trend-bars { gap: 6px; padding: 12px 2px 4px; }
+  .trend-bar-pair { height: 92px; gap: 3px; }
+  .trend-bar { width: 11px; }
+  .trend-month, .trend-savings { font-size: .6875rem; }
+  .reimb-summary-btn { margin-left: 0; }
+}

@@ -1,13 +1,13 @@
 /* Only the public application shell belongs in this cache. Financial data stays
  * in the storage/backup layers; other projects on the same origin are untouched.
  * Bump VERSION for every release that changes a precached file. */
-const VERSION = '1.7.1-offline-navigation';
+const VERSION = '1.7.1-p3-upgrade';
 const SCOPE = new URL(self.registration.scope);
 const CACHE_PREFIX = `money-management:${SCOPE.href}:`;
 const CACHE_NAME = `${CACHE_PREFIX}${VERSION}`;
 const APP_FILES = [
   'index.html', 'app.js', 'finance.js', 'storage.js', 'backup.js', 'input.js',
-  'theme.js', 'export.js', 'export-template.js', 'styles.css', 'mobile.css',
+  'theme.js', 'theme-boot.js', 'export.js', 'export-template.js', 'styles.css', 'mobile.css',
   'pwa.js', 'vault.js', 'cloud.js', 'device-books.js', 'firebase-sync.js', 'firebase-transport.js', 'manifest.webmanifest', 'icon.svg', 'icons/apple-touch-icon.png',
   'icons/icon-192.png', 'icons/icon-512.png', 'icons/maskable-512.png',
 ];
@@ -36,9 +36,16 @@ self.addEventListener('fetch', event => {
   const request = event.request;
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
-  if (url.origin !== SCOPE.origin || url.search) return;
-  // Hash routes share the same document in the offline cache.
-  if (request.mode === 'navigate') url.hash = '';
+  if (url.origin !== SCOPE.origin) return;
+  // Hash routes and launch query strings (?source=pwa, ?utm_source=...) on
+  // navigation share the same precached document. Non-navigation query requests
+  // remain untouched so export/dynamic URLs are never intercepted.
+  if (request.mode === 'navigate') {
+    url.search = '';
+    url.hash = '';
+  } else if (url.search) {
+    return;
+  }
   const appNavigation = request.mode === 'navigate' && (url.href === SCOPE.href || url.href === INDEX_URL);
   if (!appNavigation && !ASSET_URLS.has(url.href)) return;
   event.respondWith((async () => {

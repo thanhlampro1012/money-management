@@ -3,8 +3,43 @@
  * Firestore rules restrict account books and legacy encrypted books to their owner.
  */
 const SDK = 'https://www.gstatic.com/firebasejs/13.4.0';
+export const MAX_ENVELOPE_BYTES = 780_000;
+export const MAX_REMOTE_ENVELOPE_BYTES = 900_000;
+const REDIRECT_FALLBACK_CODES = new Set([
+  'auth/popup-blocked',
+  'auth/operation-not-supported-in-this-environment',
+]);
+const utf8Encoder = new TextEncoder();
 let modulesPromise;
 const failure = (code, message) => Object.assign(new Error(message), { code });
+
+export function utf8ByteLength(text) {
+  return utf8Encoder.encode(String(text ?? '')).byteLength;
+}
+
+export function serializeEnvelope(envelope, maxBytes = MAX_ENVELOPE_BYTES) {
+  const serialized = JSON.stringify(envelope);
+  if (utf8Encoder.encode(serialized).byteLength > maxBytes) {
+    throw failure('TOO_LARGE', 'Sổ quá lớn cho một tài liệu Firestore. Hãy xuất JSON và chia sổ.');
+  }
+  return serialized;
+}
+
+export function shouldFallbackToRedirect(error) {
+  return REDIRECT_FALLBACK_CODES.has(error?.code);
+}
+
+export async function signInGoogleWithFallback(authApi, auth, provider) {
+  try {
+    return await authApi.signInWithPopup(auth, provider);
+  } catch (error) {
+    if (shouldFallbackToRedirect(error) && typeof authApi.signInWithRedirect === 'function') {
+      await authApi.signInWithRedirect(auth, provider);
+      return { redirected: true };
+    }
+    throw error;
+  }
+}
 
 async function loadModules() {
   if (!modulesPromise) modulesPromise = Promise.all([
@@ -32,7 +67,7 @@ export async function createFirebaseTransport(config, { onAuthChanged = () => {}
     if (!snapshot.exists()) return null;
     const value = snapshot.data();
     if (value?.version !== 1 || !Number.isSafeInteger(value.revision) || value.revision < 1
-      || typeof value.envelope !== 'string' || value.envelope.length > 900_000) {
+      || typeof value.envelope !== 'string' || utf8ByteLength(value.envelope) > MAX_REMOTE_ENVELOPE_BYTES) {
       throw failure('REMOTE_INVALID', 'Bản Firestore không đúng định dạng hoặc vượt giới hạn an toàn.');
     }
     let envelope;
@@ -43,7 +78,9 @@ export async function createFirebaseTransport(config, { onAuthChanged = () => {}
   unsubAuth = authApi.onAuthStateChanged(auth, user => onAuthChanged(user ? { uid: user.uid, email: user.email || '' } : null), onError);
   return {
     currentUser: () => auth.currentUser ? { uid: auth.currentUser.uid, email: auth.currentUser.email || '' } : null,
-    signInGoogle: () => authApi.signInWithPopup(auth, google),
+    signInGoogle: () => signInGoogleWithFallback(authApi, auth, google),
+    signInGoogleRedirect: () => authApi.signInWithRedirect(auth, google),
+    getRedirectResult: () => typeof authApi.getRedirectResult === 'function' ? authApi.getRedirectResult(auth) : Promise.resolve(null),
     signIn: (email, password) => authApi.signInWithEmailAndPassword(auth, email, password),
     signUp: (email, password) => authApi.createUserWithEmailAndPassword(auth, email, password),
     signOut: () => authApi.signOut(auth),
@@ -57,8 +94,7 @@ export async function createFirebaseTransport(config, { onAuthChanged = () => {}
     },
     /** Transaction enforces revision compare-and-swap on the server. */
     async put(uid, expectedRevision, envelope) {
-      const serialized = JSON.stringify(envelope);
-      if (serialized.length > 780_000) throw failure('TOO_LARGE', 'Sổ quá lớn cho một tài liệu Firestore. Hãy xuất JSON và chia sổ.');
+      const serialized = serializeEnvelope(envelope);
       const target = docFor(uid);
       return dbApi.runTransaction(db, async transaction => {
         const snapshot = await transaction.get(target);

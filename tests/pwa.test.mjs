@@ -373,3 +373,52 @@ test('unsupported or blocked SW registration leaves the app usable with honest s
   assert.equal(blocked.manager.getState().offlineReady, false);
   assert.match(blocked.manager.getState().error, /vẫn dùng được khi có mạng/);
 });
+
+test('offline navigation with query strings (?source=pwa, ?utm_source=...) serves cached index while keeping non-navigation queries bypassed', async () => {
+  const h = serviceWorkerHarness({ offline: true });
+  await h.dispatch('install').done;
+  for (const route of ['?source=pwa', '?utm_source=zalo&utm_medium=share', 'index.html?source=pwa#budgets']) {
+    const request = { method: 'GET', mode: 'navigate', url: new URL(route, h.scope).href };
+    const event = h.dispatch('fetch', { request });
+    assert.ok(event.response, `handles navigate ${route}`);
+    assert.equal(await (await event.response).text(), 'cached:/money-management/index.html');
+  }
+  for (const request of [
+    { method: 'GET', mode: 'same-origin', url: `${h.scope}index.html?source=pwa` },
+    { method: 'GET', mode: 'same-origin', url: `${h.scope}app.js?v=1` },
+    { method: 'GET', mode: 'navigate', url: `${h.scope}unknown-page?source=pwa` },
+    { method: 'GET', mode: 'navigate', url: 'https://example.github.io/other-app/?source=pwa' },
+  ]) {
+    const event = h.dispatch('fetch', { request });
+    assert.equal(event.response, undefined, `ignores ${request.mode} ${request.url}`);
+  }
+  assert.deepEqual(h.calls.fetched, []);
+  assert.doesNotMatch(swSource, /VERSION\s*=\s*'1\.7\.1-offline-navigation'/);
+});
+
+test('index.html enforces strict CSP without inline scripts or unsafe-inline script-src', async () => {
+  const index = await readFile(new URL('index.html', dist), 'utf8');
+  const cspMatch = index.match(/<meta\s+http-equiv="Content-Security-Policy"\s+content="([^"]+)"/i);
+  assert.ok(cspMatch, 'CSP meta tag exists');
+  const csp = cspMatch[1];
+  const scriptSrc = csp.match(/script-src\s+([^;]+)/)?.[1] || '';
+  const connectSrc = csp.match(/connect-src\s+([^;]+)/)?.[1] || '';
+  assert.ok(scriptSrc.includes("'self'"));
+  assert.ok(scriptSrc.includes('https://www.gstatic.com'));
+  assert.ok(scriptSrc.includes('https://apis.google.com'));
+  assert.ok(scriptSrc.includes('https://accounts.google.com'));
+  assert.ok(scriptSrc.includes('https://*.firebaseapp.com'));
+  assert.equal(scriptSrc.includes("'unsafe-inline'"), false, 'script-src must not allow unsafe-inline');
+  assert.equal(scriptSrc.includes("'unsafe-eval'"), false, 'script-src must not allow unsafe-eval');
+  assert.ok(connectSrc.includes('https://*.googleapis.com'));
+  assert.ok(connectSrc.includes('https://*.firebaseio.com'));
+  assert.ok(connectSrc.includes('https://api.github.com'));
+
+  const scripts = [...index.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script>/gi)];
+  assert.ok(scripts.length >= 2);
+  for (const [, attrs, body] of scripts) {
+    assert.match(attrs, /\bsrc="/, 'every script tag loads an external file');
+    assert.equal(body.trim(), '', 'no inline script content');
+  }
+  assert.match(index, /src="\.\/theme-boot\.js"/);
+});
