@@ -100,7 +100,7 @@ export function createEmptyState(today = localDate()) {
     profile: { name: 'Bạn', currency: 'VND' },
     demo: false,
     accounts: [{ id: 'cash', name: 'Tiền mặt', initialBalance: 0, color: '#13705c', icon: 'wallet' }],
-    transactions: [], budgets: [], goals: [], customCategories: [], recurring: [],
+    transactions: [], budgets: [], goals: [], customCategories: [], recurring: [], debts: [],
   };
 }
 
@@ -247,7 +247,7 @@ function safeAdd(left, right) {
 
 /** Validate an untrusted backup and migrate original v1/v2 data to v3. */
 export function validateState(input) {
-  object(input, 'Bản sao lưu', ['version', 'profile', 'demo', 'accounts', 'transactions', 'budgets', 'goals', 'customCategories', 'recurring']);
+  object(input, 'Bản sao lưu', ['version', 'profile', 'demo', 'accounts', 'transactions', 'budgets', 'goals', 'customCategories', 'recurring', 'debts']);
   if (![1, 2, 3].includes(input.version)) fail('Phiên bản sao lưu chưa được hỗ trợ.');
   object(input.profile, 'Hồ sơ', ['name', 'currency']);
   if (input.profile.currency !== 'VND') fail('Bản sao lưu phải sử dụng đơn vị VND.');
@@ -255,9 +255,11 @@ export function validateState(input) {
   const profile = { name: string(input.profile.name, 'Tên hiển thị', 60), currency: 'VND' };
   const rawCategories = Object.hasOwn(input, 'customCategories') ? input.customCategories : [];
   const rawRecurring = Object.hasOwn(input, 'recurring') ? input.recurring : [];
+  const rawDebts = Object.hasOwn(input, 'debts') ? input.debts : [];
   collection(rawCategories, 'Danh mục tùy chỉnh', 200);
   collection(rawRecurring, 'Danh sách định kỳ', 500);
-  if (input.version < 3 && (rawCategories.length || rawRecurring.length)) fail('Danh mục tùy chỉnh và lịch định kỳ yêu cầu bản sao phiên bản 3.');
+  collection(rawDebts, 'Sổ vay và cho vay', 500);
+  if (input.version < 3 && (rawCategories.length || rawRecurring.length || rawDebts.length)) fail('Danh mục tùy chỉnh, lịch định kỳ và sổ vay yêu cầu bản sao phiên bản 3.');
   const categoryNames = new Set(CATEGORIES.map(item => `${item.type}:${normalizeSearch(item.name).trim().replace(/\s+/g, ' ')}`));
   const customCategories = rawCategories.map(item => {
     object(item, 'Danh mục tùy chỉnh', ['id', 'name', 'type', 'icon', 'color']);
@@ -336,6 +338,32 @@ export function validateState(input) {
     return { id: identifier(item.id, 'Mã khoản định kỳ'), type: item.type, amount: amount(item.amount, 'Số tiền định kỳ', 1), categoryId: item.categoryId, accountId: item.accountId, note: string(item.note, 'Ghi chú định kỳ', 2000, true), frequency: item.frequency, nextDate: item.nextDate, anchorDay: item.anchorDay, anchorMonth: item.anchorMonth, active: item.active };
   });
   uniqueIds(recurring, 'Danh sách định kỳ');
+  const debts = rawDebts.map(item => {
+    object(item, 'Khoản vay / cho vay', ['id', 'direction', 'person', 'amount', 'date', 'dueDate', 'note', 'status', 'settledAt']);
+    if (!['borrow', 'lend'].includes(item.direction)) fail('Loại sổ vay phải là đi vay hoặc cho vay.');
+    if (!isValidDate(item.date)) fail('Ngày ghi nhận khoản vay không hợp lệ.');
+    const dueDate = Object.hasOwn(item, 'dueDate') && item.dueDate !== '' ? item.dueDate : '';
+    if (dueDate && !isValidDate(dueDate)) fail('Ngày hẹn trả không hợp lệ.');
+    if (!['open', 'settled'].includes(item.status)) fail('Trạng thái khoản vay không hợp lệ.');
+    const settledAt = Object.hasOwn(item, 'settledAt') && item.settledAt !== '' ? item.settledAt : '';
+    if (item.status === 'settled') {
+      if (settledAt && !isValidDate(settledAt)) fail('Ngày tất toán không hợp lệ.');
+    } else if (settledAt) {
+      fail('Khoản chưa trả không thể có ngày tất toán.');
+    }
+    return {
+      id: identifier(item.id, 'Mã khoản vay'),
+      direction: item.direction,
+      person: string(item.person, 'Tên người liên quan', 80),
+      amount: amount(item.amount, 'Số tiền vay / cho vay', 1),
+      date: item.date,
+      dueDate,
+      note: string(item.note ?? '', 'Ghi chú khoản vay', 500, true),
+      status: item.status,
+      settledAt: item.status === 'settled' ? settledAt : '',
+    };
+  });
+  uniqueIds(debts, 'Sổ vay và cho vay');
   // Check external totals and each wallet's credits/debits independently.
   // Transfers cancel globally but can still overflow a single wallet.
   let positive = 0, negative = 0;
@@ -360,7 +388,7 @@ export function validateState(input) {
     }
   }
   safeAdd(positive, -negative);
-  return { version: 3, profile, demo: input.demo, accounts, transactions, budgets, goals, customCategories, recurring };
+  return { version: 3, profile, demo: input.demo, accounts, transactions, budgets, goals, customCategories, recurring, debts };
 }
 
 function validateRecurringDates(rule) {
@@ -522,7 +550,7 @@ function csvCell(value) {
   if (typeof value === 'number') return String(value);
   let text = String(value ?? '');
   // Quoting alone does not prevent formula execution in spreadsheet software.
-  if (/^[\s\u0000-\u001f\u007f]*[=+@-]/.test(text) || /^[\t\r\n]/.test(text)) text = `'${text}`;
+  if (/^[\s\u0000-\u001f\u007f]*[=+@|-]/.test(text) || /^[\t\r\n]/.test(text)) text = `'${text}`;
   return `"${text.replace(/"/g, '""')}"`;
 }
 
@@ -675,7 +703,7 @@ export function toggleTransactionReimbursed(state, transactionId) {
 
 /** Restore a deleted transaction, budget, or goal cleanly for 1-click Undo. */
 export function restoreDeletedRecord(currentState, { kind, record, index = 0, beforeState = null, sameRevision = false }) {
-  if (!['transactions', 'budgets', 'goals'].includes(kind)) fail('Không hỗ trợ hoàn tác mục này.');
+  if (!['transactions', 'budgets', 'goals', 'debts'].includes(kind)) fail('Không hỗ trợ hoàn tác mục này.');
   if (sameRevision && beforeState) return validateState(beforeState);
   const next = validateState(currentState);
   if (!record || typeof record !== 'object') fail('Không còn dữ liệu để hoàn tác.');
@@ -684,4 +712,305 @@ export function restoreDeletedRecord(currentState, { kind, record, index = 0, be
     next[kind].splice(position, 0, structuredClone(record));
   }
   return validateState(next);
+}
+
+/** Summarize open and settled debt/loan balances without altering wallet balances. */
+export function summarizeDebts(debts = []) {
+  let borrowOpen = 0, lendOpen = 0, borrowSettled = 0, lendSettled = 0;
+  let borrowOpenCount = 0, lendOpenCount = 0, settledCount = 0;
+  for (const item of debts) {
+    if (item.status === 'settled') {
+      settledCount++;
+      if (item.direction === 'borrow') borrowSettled = safeAdd(borrowSettled, item.amount);
+      else lendSettled = safeAdd(lendSettled, item.amount);
+    } else if (item.direction === 'borrow') {
+      borrowOpenCount++;
+      borrowOpen = safeAdd(borrowOpen, item.amount);
+    } else {
+      lendOpenCount++;
+      lendOpen = safeAdd(lendOpen, item.amount);
+    }
+  }
+  return {
+    borrowOpen, lendOpen, borrowSettled, lendSettled,
+    borrowOpenCount, lendOpenCount, settledCount,
+    netPosition: safeAdd(lendOpen, -borrowOpen),
+  };
+}
+
+/** Toggle a debt/loan entry between open (Chưa trả) and settled (Đã tất toán). */
+export function toggleDebtSettled(state, debtId, settledDate = localDate()) {
+  if (!isValidDate(settledDate)) fail('Ngày tất toán không hợp lệ.');
+  const next = validateState(state);
+  const record = next.debts.find(item => item.id === debtId);
+  if (!record) fail('Không tìm thấy khoản vay / cho vay.');
+  if (record.status === 'settled') {
+    record.status = 'open';
+    record.settledAt = '';
+  } else {
+    record.status = 'settled';
+    record.settledAt = settledDate;
+  }
+  return validateState(next);
+}
+
+/* ---------- Bank Statement CSV Import (VN banks + UTF-8 BOM + dedup) ---------- */
+
+function detectCsvDelimiter(sampleLines) {
+  const candidates = [',', ';', '\t'];
+  let best = ',', bestScore = -1;
+  for (const delim of candidates) {
+    let score = 0;
+    for (const line of sampleLines) {
+      let inQuotes = false, count = 0;
+      for (let i = 0; i < line.length; i++) {
+        const ch = line[i];
+        if (ch === '"') inQuotes = !inQuotes;
+        else if (!inQuotes && ch === delim) count++;
+      }
+      score += count;
+    }
+    if (score > bestScore) { bestScore = score; best = delim; }
+  }
+  return best;
+}
+
+function parseCsvRows(text, delimiter) {
+  const rows = [];
+  let row = [], cell = '', inQuotes = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (inQuotes) {
+      if (ch === '"') {
+        if (text[i + 1] === '"') { cell += '"'; i++; }
+        else inQuotes = false;
+      } else {
+        cell += ch;
+      }
+      continue;
+    }
+    if (ch === '"') { inQuotes = true; continue; }
+    if (ch === delimiter) { row.push(cell); cell = ''; continue; }
+    if (ch === '\r' || ch === '\n') {
+      if (ch === '\r' && text[i + 1] === '\n') i++;
+      row.push(cell);
+      if (row.some(col => col.trim() !== '')) rows.push(row);
+      row = []; cell = '';
+      continue;
+    }
+    cell += ch;
+  }
+  row.push(cell);
+  if (row.some(col => col.trim() !== '')) rows.push(row);
+  return rows;
+}
+
+function parseStatementDate(raw) {
+  const cleaned = String(raw ?? '').trim().replace(/^'+/, '');
+  if (!cleaned) return null;
+  const iso = cleaned.match(/\b((?:19|20)\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b/);
+  if (iso) {
+    const d = `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
+    return isValidDate(d) ? d : null;
+  }
+  const vn = cleaned.match(/\b(\d{1,2})[/.-](\d{1,2})[/.-]((?:19|20)\d{2})\b/);
+  if (vn) {
+    const d = `${vn[3]}-${vn[2].padStart(2, '0')}-${vn[1].padStart(2, '0')}`;
+    return isValidDate(d) ? d : null;
+  }
+  return null;
+}
+
+function parseStatementAmount(raw) {
+  let text = String(raw ?? '').trim();
+  if (!text || text === '-' || text === '--' || text === '—') return null;
+  let negative = false;
+  if (/^\(.*\)$/.test(text)) { negative = true; text = text.slice(1, -1).trim(); }
+  text = text.replace(/^(?:VND|VNĐ|₫|đ)\s*/i, '').replace(/\s*(?:VND|VNĐ|₫|đ)$/i, '').replace(/[\s\u00a0]/g, '');
+  if (text.startsWith('+')) text = text.slice(1);
+  else if (text.startsWith('-') || text.startsWith('−')) { negative = true; text = text.slice(1); }
+  if (!text || !/^\d[\d.,]*$/.test(text)) return null;
+
+  const dots = (text.match(/\./g) || []).length;
+  const commas = (text.match(/,/g) || []).length;
+  let normalized = text;
+  if (dots > 0 && commas > 0) {
+    // Whichever separator appears last with <=2 digits after it is decimal
+    const lastDot = text.lastIndexOf('.'), lastComma = text.lastIndexOf(',');
+    if (lastDot > lastComma && text.length - lastDot - 1 <= 2) {
+      normalized = text.replace(/,/g, '');
+    } else if (lastComma > lastDot && text.length - lastComma - 1 <= 2) {
+      normalized = text.replace(/\./g, '').replace(',', '.');
+    } else {
+      normalized = text.replace(/[.,]/g, '');
+    }
+  } else if (dots === 1 && /^\d+\.\d{1,2}$/.test(text)) {
+    normalized = text;
+  } else if (commas === 1 && /^\d+,\d{1,2}$/.test(text)) {
+    normalized = text.replace(',', '.');
+  } else {
+    normalized = text.replace(/[.,]/g, '');
+  }
+  const num = Number(normalized);
+  if (!Number.isFinite(num)) return null;
+  const rounded = Math.round(num);
+  if (rounded > MAX_AMOUNT) return null;
+  return negative ? -rounded : rounded;
+}
+
+function detectStatementColumns(headerCells) {
+  const norm = headerCells.map(cell => normalizeSearch(String(cell ?? '')).replace(/[^a-z0-9/+\s-]/g, ' ').replace(/\s+/g, ' ').trim());
+  const findIdx = (patterns, exclude = []) => norm.findIndex((h, idx) => !exclude.includes(idx) && patterns.some(re => re.test(h)));
+  const dateIdx = findIdx([/^(ngay|date|thoi gian|time|posting date|value date|transaction date|ngay gd|ngay giao dich|ngay hach toan|ngay chung tu)\b/, /\b(ngay gd|ngay giao dich|transaction date|posting date)\b/]);
+  const debitIdx = findIdx([/\b(ghi no|so tien ghi no|tien ra|rut ra|debit|withdrawal|chi tieu|phat sinh no)\b/, /^no$/], [dateIdx]);
+  const creditIdx = findIdx([/\b(ghi co|so tien ghi co|tien vao|gui vao|credit|deposit|thu nhap|phat sinh co)\b/, /^co$/], [dateIdx, debitIdx]);
+  const amountIdx = findIdx([/\b(so tien|amount|gia tri|phat sinh|value|so tien vnd|so tien \(vnd\))\b/], [dateIdx, debitIdx, creditIdx]);
+  const typeIdx = findIdx([/^(loai|loai giao dich|type|dr\/cr|d\/c|debit\/credit|chieu giao dich)$/], [dateIdx, debitIdx, creditIdx, amountIdx]);
+  const descIdx = findIdx([/\b(mo ta|noi dung|dien giai|ghi chu|description|details|remark|narrative|memo|content|dien giai giao dich)\b/], [dateIdx, debitIdx, creditIdx, amountIdx, typeIdx]);
+  const categoryIdx = findIdx([/^(danh muc|category|nhom)$/], [dateIdx, debitIdx, creditIdx, amountIdx, typeIdx, descIdx]);
+  const hasMoney = amountIdx >= 0 || debitIdx >= 0 || creditIdx >= 0;
+  if (dateIdx < 0 || !hasMoney) return null;
+  return { dateIdx, descIdx, amountIdx, debitIdx, creditIdx, typeIdx, categoryIdx };
+}
+
+function transactionFingerprint({ date, type, amount: amt, note }) {
+  const cleanNote = normalizeSearch(String(note ?? '')).trim().replace(/\s+/g, ' ');
+  return `${date}|${type}|${amt}|${cleanNote}`;
+}
+
+/**
+ * Parse a Vietnamese bank statement or Money Management CSV (UTF-8 BOM safe),
+ * detect Date/Description/Amount/Type (or Debit/Credit) columns, and flag duplicates
+ * against existing ledger transactions for preview before committing.
+ */
+export function parseBankStatementCSV(rawText, state, options = {}) {
+  if (typeof rawText !== 'string') fail('Nội dung CSV không hợp lệ.');
+  const stripped = rawText.replace(/^\uFEFF/, '');
+  if (!stripped.trim()) fail('Tệp CSV đang trống.');
+  const sampleLines = stripped.split(/\r\n|\n|\r/).filter(line => line.trim()).slice(0, 12);
+  const delimiter = detectCsvDelimiter(sampleLines);
+  const rawRows = parseCsvRows(stripped, delimiter);
+  if (rawRows.length < 2) fail('Tệp CSV cần có dòng tiêu đề và ít nhất một dòng giao dịch.');
+
+  let headerRowIdx = -1, columns = null;
+  for (let i = 0; i < Math.min(rawRows.length, 15); i++) {
+    const detected = detectStatementColumns(rawRows[i]);
+    if (detected) { headerRowIdx = i; columns = detected; break; }
+  }
+  if (!columns) fail('Không nhận diện được cột Ngày và Số tiền (hoặc Ghi nợ / Ghi có) trong tệp CSV.');
+
+  const accountId = options.accountId || state?.accounts?.[0]?.id || 'cash';
+  const defaultExpenseCategoryId = options.defaultExpenseCategoryId || 'other-expense';
+  const defaultIncomeCategoryId = options.defaultIncomeCategoryId || 'other-income';
+  const categories = getCategories(state);
+  const catByNormName = new Map(categories.map(c => [`${c.type}:${normalizeSearch(c.name).trim()}`, c.id]));
+
+  const existingCounts = new Map();
+  for (const tx of (state?.transactions || [])) {
+    if (tx.type === 'transfer') continue;
+    const fp = transactionFingerprint(tx);
+    existingCounts.set(fp, (existingCounts.get(fp) || 0) + 1);
+  }
+  const seenCounts = new Map();
+
+  const rows = [], errors = [];
+  for (let r = headerRowIdx + 1; r < rawRows.length; r++) {
+    const cells = rawRows[r];
+    const lineNo = r + 1;
+    const rawDate = cells[columns.dateIdx] ?? '';
+    const date = parseStatementDate(rawDate);
+    if (!date) {
+      // Bỏ qua dòng tổng kết cuối sao kê (VD: "Tổng cộng", "Số dư cuối kỳ")
+      const joined = normalizeSearch(cells.join(' '));
+      if (/\b(tong cong|so du|ending balance|opening balance|total)\b/.test(joined)) continue;
+      errors.push({ line: lineNo, reason: `Ngày không hợp lệ: "${String(rawDate).trim().slice(0, 32)}"` });
+      continue;
+    }
+
+    let type = null, amt = null;
+    if (columns.debitIdx >= 0 || columns.creditIdx >= 0) {
+      const debitVal = columns.debitIdx >= 0 ? parseStatementAmount(cells[columns.debitIdx]) : null;
+      const creditVal = columns.creditIdx >= 0 ? parseStatementAmount(cells[columns.creditIdx]) : null;
+      const dAbs = debitVal !== null ? Math.abs(debitVal) : 0;
+      const cAbs = creditVal !== null ? Math.abs(creditVal) : 0;
+      if (dAbs > 0 && cAbs === 0) { type = 'expense'; amt = dAbs; }
+      else if (cAbs > 0 && dAbs === 0) { type = 'income'; amt = cAbs; }
+      else if (dAbs > 0 && cAbs > 0) {
+        errors.push({ line: lineNo, reason: 'Cả hai cột Ghi nợ và Ghi có đều có giá trị.' });
+        continue;
+      }
+    }
+    if (amt === null && columns.amountIdx >= 0) {
+      const parsedAmt = parseStatementAmount(cells[columns.amountIdx]);
+      if (parsedAmt !== null && parsedAmt !== 0) {
+        amt = Math.abs(parsedAmt);
+        const typeRaw = columns.typeIdx >= 0 ? normalizeSearch(String(cells[columns.typeIdx] ?? '')).trim() : '';
+        if (typeRaw) {
+          if (/^(thu|thu nhap|income|credit|cr|\+|tien vao|in|gui vao|ghi co)$/.test(typeRaw)) type = 'income';
+          else if (/^(chi|chi tieu|expense|debit|dr|-|tien ra|out|rut ra|ghi no)$/.test(typeRaw)) type = 'expense';
+          else if (/^(chuyen|chuyen giua vi|transfer)$/.test(typeRaw)) {
+            errors.push({ line: lineNo, reason: 'Bỏ qua dòng chuyển ví (hãy nhập thủ công để chọn 2 ví).' });
+            continue;
+          }
+        }
+        if (!type) type = parsedAmt < 0 ? 'expense' : 'income';
+      }
+    }
+
+    if (!type || !amt || amt <= 0) {
+      errors.push({ line: lineNo, reason: 'Không đọc được số tiền hợp lệ (> 0).' });
+      continue;
+    }
+
+    let note = columns.descIdx >= 0 ? String(cells[columns.descIdx] ?? '') : '';
+    note = note.replace(/\u0000/g, '').replace(/^'(?=[=+@|-])/, '').trim().slice(0, 2000);
+
+    let categoryId = type === 'income' ? defaultIncomeCategoryId : defaultExpenseCategoryId;
+    if (columns.categoryIdx >= 0) {
+      const catKey = `${type}:${normalizeSearch(String(cells[columns.categoryIdx] ?? '')).trim()}`;
+      if (catByNormName.has(catKey)) categoryId = catByNormName.get(catKey);
+    }
+
+    const fp = transactionFingerprint({ date, type, amount: amt, note });
+    const seen = (seenCounts.get(fp) || 0) + 1;
+    seenCounts.set(fp, seen);
+    const duplicate = seen <= (existingCounts.get(fp) || 0);
+
+    rows.push({ line: lineNo, date, type, amount: amt, note, accountId, categoryId, duplicate, fingerprint: fp });
+  }
+
+  const duplicateCount = rows.filter(r => r.duplicate).length;
+  return {
+    delimiter,
+    columns,
+    totalRows: rows.length + errors.length,
+    validCount: rows.length,
+    newCount: rows.length - duplicateCount,
+    duplicateCount,
+    errorCount: errors.length,
+    rows,
+    errors,
+  };
+}
+
+/** Commit previewed bank CSV rows into the ledger with optional duplicate skipping. */
+export function applyImportedTransactions(state, previewRows, { skipDuplicates = true, now = new Date() } = {}) {
+  const next = validateState(state);
+  const stampBase = now instanceof Date && !Number.isNaN(now.getTime()) ? now.getTime() : Date.now();
+  let importedCount = 0, skippedDuplicates = 0;
+  for (const row of (previewRows || [])) {
+    if (skipDuplicates && row.duplicate) { skippedDuplicates++; continue; }
+    next.transactions.push({
+      id: uid(),
+      type: row.type,
+      amount: row.amount,
+      date: row.date,
+      categoryId: row.categoryId,
+      accountId: row.accountId,
+      note: String(row.note ?? '').replace(/\u0000/g, '').trim().slice(0, 2000),
+      createdAt: new Date(stampBase + importedCount).toISOString(),
+    });
+    importedCount++;
+  }
+  return { state: validateState(next), importedCount, skippedDuplicates };
 }

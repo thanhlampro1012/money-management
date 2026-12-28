@@ -7,6 +7,7 @@ import {
   advanceRecurringDate, createRecurringTransaction, skipRecurringOccurrence,
   chartTickIndices, deriveMonthlyTrend, forecastBudgetBurnRate,
   summarizeReimbursements, toggleTransactionReimbursed, restoreDeletedRecord,
+  summarizeDebts, toggleDebtSettled, parseBankStatementCSV, applyImportedTransactions,
 } from '../dist/finance.js';
 
 function fixture() {
@@ -645,4 +646,92 @@ test('restoreDeletedRecord supports clean snapshot undo and post-edit re-inserti
     kind: 'goals', record: deletedGoal, index: 0, beforeState: base, sameRevision: true,
   });
   assert.deepEqual(restoredGoal.goals, base.goals);
+});
+
+test('parseBankStatementCSV supports Vietnamese bank formats, UTF-8 BOM, deduplication, and CSV formula injection protection', () => {
+  const state = validateState(fixture());
+  // 1. Vietnamese bank CSV with UTF-8 BOM, leading title rows, Debit/Credit columns, and summary footer
+  const bankCsv = '\uFEFFSAO KÊ TÀI KHOẢN VIETCOMBANK\r\n'
+    + 'Chủ tài khoản: NGUYEN VAN A\r\n'
+    + 'Ngày GD,Diễn giải,Ghi nợ,Ghi có\r\n'
+    + '02/11/2026,"Bữa trưa cùng đồng nghiệp",150.000,\r\n' // trùng với food1
+    + '05/11/2026,"Mua sách kỹ năng",320.000,\r\n'
+    + '06/11/2026,"Thưởng dự án",,2.500.000\r\n'
+    + 'Tổng cộng,,470.000,2.500.000\r\n';
+  const preview = parseBankStatementCSV(bankCsv, state, { accountId: 'bank' });
+  assert.equal(preview.validCount, 3);
+  assert.equal(preview.duplicateCount, 1);
+  assert.equal(preview.newCount, 2);
+  assert.equal(preview.errorCount, 0);
+  assert.equal(preview.rows[0].duplicate, true);
+  assert.equal(preview.rows[1].type, 'expense');
+  assert.equal(preview.rows[1].amount, 320_000);
+  assert.equal(preview.rows[2].type, 'income');
+  assert.equal(preview.rows[2].amount, 2_500_000);
+
+  const committed = applyImportedTransactions(state, preview.rows, { skipDuplicates: true });
+  assert.equal(committed.importedCount, 2);
+  assert.equal(committed.skippedDuplicates, 1);
+  assert.equal(committed.state.transactions.length, state.transactions.length + 2);
+
+  // Re-importing the exact same CSV flags all 3 rows as duplicates
+  const secondPreview = parseBankStatementCSV(bankCsv, committed.state, { accountId: 'bank' });
+  assert.equal(secondPreview.duplicateCount, 3);
+  assert.equal(secondPreview.newCount, 0);
+
+  // 2. Single Amount + Type CSV with semicolon delimiter and formula-injection export round-trip
+  const injectedState = structuredClone(state);
+  injectedState.transactions.push(
+    { id: 'f-pipe', type: 'expense', amount: 50_000, date: '2026-11-10', categoryId: 'food', accountId: 'bank', note: '|calc', createdAt: '2026-11-10T01:00:00.000Z' },
+    { id: 'f-eq', type: 'expense', amount: 60_000, date: '2026-11-11', categoryId: 'food', accountId: 'bank', note: '=SUM(A1:A5)', createdAt: '2026-11-11T01:00:00.000Z' },
+  );
+  const exportedCsv = makeCSV(injectedState.transactions, injectedState);
+  assert.ok(exportedCsv.startsWith('\uFEFF'));
+  assert.ok(exportedCsv.includes('"\'|calc"'));
+  assert.ok(exportedCsv.includes('"\'=SUM(A1:A5)"'));
+  // Round-trip exported CSV back through importer detects all non-transfer rows as duplicates cleanly
+  const rt = parseBankStatementCSV(exportedCsv, injectedState, { accountId: 'bank' });
+  assert.equal(rt.duplicateCount, injectedState.transactions.length);
+  assert.equal(rt.newCount, 0);
+});
+
+test('Debt / Loan ledger (Sổ Vay / Cho vay) validates, migrates older backups, toggles settlement, and supports undo', () => {
+  const legacyV3 = fixture();
+  delete legacyV3.debts;
+  const migrated = validateState(legacyV3);
+  assert.deepEqual(migrated.debts, []);
+
+  migrated.debts = [
+    { id: 'd1', direction: 'lend', person: 'Minh', amount: 2_000_000, date: '2026-11-05', dueDate: '2026-12-05', note: 'Ứng vé máy bay', status: 'open', settledAt: '' },
+    { id: 'd2', direction: 'borrow', person: 'Lan', amount: 750_000, date: '2026-11-10', dueDate: '', note: 'Chia tiền ăn', status: 'open', settledAt: '' },
+  ];
+  const valid = validateState(migrated);
+  const sum1 = summarizeDebts(valid.debts);
+  assert.equal(sum1.lendOpen, 2_000_000);
+  assert.equal(sum1.borrowOpen, 750_000);
+  assert.equal(sum1.netPosition, 1_250_000);
+  assert.equal(sum1.settledCount, 0);
+
+  const settled = toggleDebtSettled(valid, 'd2', '2026-11-20');
+  assert.equal(settled.debts[1].status, 'settled');
+  assert.equal(settled.debts[1].settledAt, '2026-11-20');
+  const sum2 = summarizeDebts(settled.debts);
+  assert.equal(sum2.borrowOpen, 0);
+  assert.equal(sum2.borrowSettled, 750_000);
+  assert.equal(sum2.settledCount, 1);
+
+  const reopened = toggleDebtSettled(settled, 'd2', '2026-11-21');
+  assert.equal(reopened.debts[1].status, 'open');
+  assert.equal(reopened.debts[1].settledAt, '');
+
+  // Undo deleted debt works
+  const withoutD1 = structuredClone(valid);
+  withoutD1.debts = withoutD1.debts.filter(d => d.id !== 'd1');
+  const restored = restoreDeletedRecord(withoutD1, { kind: 'debts', record: valid.debts[0], index: 0, beforeState: valid, sameRevision: true });
+  assert.deepEqual(restored.debts, valid.debts);
+
+  // Invalid debt states rejected
+  const badStatus = structuredClone(valid);
+  badStatus.debts[0].settledAt = '2026-11-12';
+  assert.throws(() => validateState(badStatus), /chưa trả/);
 });

@@ -1,4 +1,4 @@
-import { getCategories, createEmptyState, createDemoState, localDate, monthKey, shiftMonth, daysInMonth, isValidDate, formatMoney, formatCompact, validateState, deriveMonthly, accountBalance, allTimeBalance, filterTransactions, createRecurringTransaction, skipRecurringOccurrence, uid, chartTickIndices, deriveMonthlyTrend, forecastBudgetBurnRate, summarizeReimbursements, toggleTransactionReimbursed, restoreDeletedRecord } from './finance.js';
+import { getCategories, createEmptyState, createDemoState, localDate, monthKey, shiftMonth, daysInMonth, isValidDate, formatMoney, formatCompact, validateState, deriveMonthly, accountBalance, allTimeBalance, filterTransactions, makeCSV, createRecurringTransaction, skipRecurringOccurrence, uid, chartTickIndices, deriveMonthlyTrend, forecastBudgetBurnRate, summarizeReimbursements, toggleTransactionReimbursed, restoreDeletedRecord, summarizeDebts, toggleDebtSettled, parseBankStatementCSV, applyImportedTransactions } from './finance.js';
 
 import { openDeviceBooks, ACTIVE_BOOK } from './device-books.js';
 import { LedgerStore } from './storage.js';
@@ -57,8 +57,9 @@ const clone = () => structuredClone(state);
 const monthLabel = month => `Tháng ${Number(month.slice(5))}, ${month.slice(0,4)}`;
 const dateLabel = date => `${date.slice(8,10)}/${date.slice(5,7)}/${date.slice(0,4)}`;
 const percent = n => new Intl.NumberFormat('vi-VN', {maximumFractionDigits:1}).format(n);
-const routes = [ ['overview','grid','Tổng quan'], ['transactions','exchange','Giao dịch'], ['recurring','calendar','Khoản định kỳ'], ['budgets','pie','Ngân sách'], ['goals','target','Mục tiêu'], ['wallets','wallet','Ví của tôi'], ['categories','grid','Danh mục'], ['reports','chart','Báo cáo'] ];
-const ui = {month:monthKey(localDate()), route:'overview', query:'',type:'all',categoryId:'all',accountId:'all',reimbursement:'all',page:1,allMonths:false,customRange:false,startDate:'',endDate:'',chartMode:'cumulative',menu:false};
+const routes = [ ['overview','grid','Tổng quan'], ['transactions','exchange','Giao dịch'], ['recurring','calendar','Khoản định kỳ'], ['budgets','pie','Ngân sách'], ['goals','target','Mục tiêu'], ['debts','coins','Vay & cho vay'], ['wallets','wallet','Ví của tôi'], ['categories','grid','Danh mục'], ['reports','chart','Báo cáo'] ];
+const ui = {month:monthKey(localDate()), route:'overview', query:'',type:'all',categoryId:'all',accountId:'all',reimbursement:'all',debtStatus:'all',debtDirection:'all',page:1,allMonths:false,customRange:false,startDate:'',endDate:'',chartMode:'cumulative',menu:false};
+let csvImportState = null;
 let storageIssue = '', corruptRaw = null, lastFocus = null;
 let commitSeq = 0;
 let formDirty = false;
@@ -260,7 +261,7 @@ function render() {
 }
 
 function renderPage() {
-  return ({overview:renderOverview,transactions:renderTransactions,recurring:renderRecurring,categories:renderCategories,budgets:renderBudgets,goals:renderGoals,wallets:renderWallets,reports:renderReports,settings:renderSettings}[ui.route])();
+  return ({overview:renderOverview,transactions:renderTransactions,recurring:renderRecurring,categories:renderCategories,budgets:renderBudgets,goals:renderGoals,debts:renderDebts,wallets:renderWallets,reports:renderReports,settings:renderSettings}[ui.route])();
 }
 function demoNotice() { return state.demo?`<div class="demo-notice"><span>Đang dùng <strong>dữ liệu mẫu</strong>.</span><button class="btn ghost small" data-action="start-fresh">Bắt đầu sổ mới</button></div>`:''; }
 
@@ -370,7 +371,7 @@ function renderTransactionResults() {
 function renderTransactions() {
   const period=ui.customRange?'range':ui.allMonths?'all':'month';
   return `${pageHeader('Giao dịch','Thu nhập, chi tiêu và chuyển tiền giữa các ví.',(period==='month'?monthControl():'')+addButton())}${demoNotice()}
-    <section class="card"><div class="toolbar"><div class="search-box">${icon('search')}<input id="transaction-search" type="search" placeholder="Tìm ghi chú, danh mục, ví…" aria-label="Tìm giao dịch" value="${esc(ui.query)}" autocomplete="off"></div><button class="btn secondary" data-action="export-excel">${icon('download')}Xuất Excel</button></div>
+    <section class="card"><div class="toolbar"><div class="search-box">${icon('search')}<input id="transaction-search" type="search" placeholder="Tìm ghi chú, danh mục, ví…" aria-label="Tìm giao dịch" value="${esc(ui.query)}" autocomplete="off"></div><div class="toolbar-actions"><button class="btn secondary" data-action="import-csv">${icon('upload')}Nhập sao kê CSV</button><button class="btn secondary" data-action="export-csv">${icon('download')}Xuất CSV</button><button class="btn secondary" data-action="export-excel">${icon('download')}Xuất Excel</button></div></div>
     <div class="filters">
       <label><span>Khoảng thời gian</span><select class="form-control" id="filter-period"><option value="month" ${period==='month'?'selected':''}>Theo tháng</option><option value="range" ${period==='range'?'selected':''}>Từ ngày đến ngày</option><option value="all" ${period==='all'?'selected':''}>Tất cả thời gian</option></select></label>
       <label><span>Loại giao dịch</span><select class="form-control" id="filter-type" data-filter="type"><option value="all">Tất cả loại</option><option value="income" ${ui.type==='income'?'selected':''}>Thu nhập</option><option value="expense" ${ui.type==='expense'?'selected':''}>Chi tiêu</option><option value="transfer" ${ui.type==='transfer'?'selected':''}>Chuyển giữa ví</option></select></label>
@@ -396,6 +397,39 @@ function renderBudgets() {
 function renderGoals() {
   return `${pageHeader('Mục tiêu tiết kiệm','Theo dõi số tiền đã dành dụm và thời hạn của từng mục tiêu.',`<button class="btn primary" data-action="add-goal">${icon('plus')}Tạo mục tiêu</button>`)}${demoNotice()}<div class="info-note">${icon('info')}<span>Mục tiêu là số tiền bạn tự ghi nhận đã để dành; cập nhật mục tiêu không làm thay đổi số dư các ví.</span></div>
   ${state.goals.length?`<div class="goal-grid">${state.goals.map(g=>{const p=g.saved/g.target*100;return `<article class="card goal-card"><div class="card-header"><span class="goal-icon" style="--item-color:${g.color};color:${g.color};background:${g.color}15">${icon(g.icon)}</span><div class="row-actions"><button class="icon-btn" data-action="edit-goal" data-id="${g.id}" aria-label="Sửa mục tiêu ${esc(g.name)}">${icon('edit')}</button><button class="icon-btn" data-action="delete-goal" data-id="${g.id}" aria-label="Xóa mục tiêu ${esc(g.name)}">${icon('trash')}</button></div></div><div class="card-body"><span class="goal-status ${p>=100?'positive':''}">${p>=100?'Đã hoàn thành':g.deadline<localDate()?'Đã đến hạn':'Đang tích lũy'}</span><h2>${esc(g.name)}</h2><p class="muted">${icon('calendar')} Hạn ${dateLabel(g.deadline)}</p><div class="goal-amount"><strong>${money(g.saved)}</strong><span>/ ${money(g.target)}</span></div>${progress(p,g.color)}<div class="budget-meta"><strong>${percent(p)}%</strong><span>Còn ${money(Math.max(0,g.target-g.saved))}</span></div><button class="btn ${p>=100?'secondary':'primary'}" data-action="contribute-goal" data-id="${g.id}">${icon('plus')}Ghi nhận tiết kiệm</button></div></article>`;}).join('')}</div>`:`<section class="card">${empty('Chưa có mục tiêu tiết kiệm','Nhập số tiền cần đạt và thời hạn dự kiến.',`<button class="btn primary" data-action="add-goal">${icon('plus')}Tạo mục tiêu đầu tiên</button>`)}</section>`}`;
+}
+
+function renderDebts() {
+  const debts = state.debts || [];
+  const sum = summarizeDebts(debts);
+  const today = localDate();
+  const visible = debts.filter(d => {
+    if (ui.debtDirection !== 'all' && d.direction !== ui.debtDirection) return false;
+    if (ui.debtStatus !== 'all' && d.status !== ui.debtStatus) return false;
+    return true;
+  }).sort((a, b) => Number(a.status === 'settled') - Number(b.status === 'settled') || (a.dueDate || '9999-99-99').localeCompare(b.dueDate || '9999-99-99') || b.date.localeCompare(a.date));
+  return `${pageHeader('Sổ Vay & Cho vay','Theo dõi các khoản nợ phải trả và khoản cho vay đồng bộ cùng sổ thu chi.',`<button class="btn primary" data-action="add-debt">${icon('plus')}Thêm khoản vay / cho vay</button>`)}${demoNotice()}
+    <div class="info-note">${icon('info')}<span>Sổ vay theo dõi riêng công nợ cá nhân (Chưa trả / Đã tất toán) và đồng bộ cùng bản sao lưu, không tự động làm thay đổi số dư các ví.</span></div>
+    <section class="stat-grid debt-stats" aria-label="Tổng quan vay và cho vay">
+      <article class="stat-card"><div class="stat-label"><span>Đang cho vay (chưa thu)</span><span class="stat-icon income-icon">${icon('income')}</span></div><div class="stat-value positive">${money(sum.lendOpen)}</div><div class="stat-footer">${sum.lendOpenCount} khoản đang mở</div></article>
+      <article class="stat-card"><div class="stat-label"><span>Đang vay (nợ chưa trả)</span><span class="stat-icon expense-icon">${icon('expense')}</span></div><div class="stat-value ${sum.borrowOpen>0?'negative':''}">${money(sum.borrowOpen)}</div><div class="stat-footer">${sum.borrowOpenCount} khoản đang nợ</div></article>
+      <article class="stat-card"><div class="stat-label"><span>Chênh lệch công nợ</span><span class="stat-icon savings-icon">${icon('coins')}</span></div><div class="stat-value ${sum.netPosition<0?'negative':'positive'}">${sum.netPosition>0?'+':sum.netPosition<0?'−':''}${money(Math.abs(sum.netPosition))}</div><div class="stat-footer">${sum.settledCount} khoản đã tất toán</div></article>
+    </section>
+    <section class="card"><div class="filters">
+      <label><span>Chiều công nợ</span><select class="form-control" id="filter-debt-direction" data-filter="debtDirection"><option value="all" ${ui.debtDirection==='all'?'selected':''}>Tất cả</option><option value="lend" ${ui.debtDirection==='lend'?'selected':''}>Cho vay (phải thu)</option><option value="borrow" ${ui.debtDirection==='borrow'?'selected':''}>Đi vay (phải trả)</option></select></label>
+      <label><span>Trạng thái</span><select class="form-control" id="filter-debt-status" data-filter="debtStatus"><option value="all" ${ui.debtStatus==='all'?'selected':''}>Tất cả trạng thái</option><option value="open" ${ui.debtStatus==='open'?'selected':''}>Chưa trả</option><option value="settled" ${ui.debtStatus==='settled'?'selected':''}>Đã tất toán</option></select></label>
+    </div>
+    ${visible.length?`<div class="debt-list">${visible.map(d=>{
+      const overdue = d.status === 'open' && d.dueDate && d.dueDate < today;
+      const isLend = d.direction === 'lend';
+      return `<article class="debt-row${d.status==='settled'?' is-settled':''}"><div class="debt-main"><div class="debt-meta"><span class="debt-badge ${isLend?'is-lend':'is-borrow'}">${isLend?'Cho vay':'Đi vay'}</span><span class="debt-badge ${d.status==='settled'?'is-done':overdue?'is-overdue':'is-open'}">${d.status==='settled'?'Đã tất toán':overdue?'Quá hạn trả':'Chưa trả'}</span><span class="muted">Ngày ${dateLabel(d.date)}${d.dueDate?` · Hạn ${dateLabel(d.dueDate)}`:''}${d.status==='settled'&&d.settledAt?` · Tất toán ${dateLabel(d.settledAt)}`:''}</span></div><h3>${esc(d.person)}</h3>${d.note?`<p class="muted">${esc(d.note)}</p>`:''}</div><div class="debt-end"><strong class="debt-amount ${isLend?'positive':'negative'}">${isLend?'+':'−'}${money(d.amount)}</strong><div class="row-actions"><button class="btn ${d.status==='settled'?'ghost':'secondary'} small" data-action="toggle-debt-settled" data-id="${esc(d.id)}">${d.status==='settled'?'Mở lại chưa trả':'Đã tất toán'}</button><button class="icon-btn" data-action="edit-debt" data-id="${esc(d.id)}" aria-label="Sửa khoản ${esc(d.person)}">${icon('edit')}</button><button class="icon-btn" data-action="delete-debt" data-id="${esc(d.id)}" aria-label="Xóa khoản ${esc(d.person)}">${icon('trash')}</button></div></div></article>`;
+    }).join('')}</div>`:empty('Chưa có khoản vay / cho vay','Ghi lại khoản vay mượn với bạn bè hoặc gia đình để tránh quên hạn trả.',`<button class="btn primary" data-action="add-debt">${icon('plus')}Thêm khoản đầu tiên</button>`)}</section>`;
+}
+
+function debtModal(id) {
+  const d = (state.debts || []).find(item => item.id === id);
+  if (id && !d) return;
+  openModal(d ? 'Sửa khoản vay / cho vay' : 'Thêm khoản vay / cho vay', `<form id="debt-form" data-id="${d?.id || ''}"><div class="form-grid">${selectField('direction','Loại khoản',[['lend','Tôi cho vay (người khác nợ tôi)'],['borrow','Tôi đi vay (tôi nợ người khác)']],d?.direction||'lend')}${selectField('status','Trạng thái',[['open','Chưa trả'],['settled','Đã tất toán']],d?.status||'open')}${field('person','Người vay / cho vay',d?.person||'',{maxlength:80,span:true,helper:'Ví dụ: Minh, Lan, Anh Tuấn…'})}${moneyField('amount','Số tiền (VND)',d?.amount||'',{span:true})}${field('date','Ngày vay / cho vay',d?.date||localDate(),{type:'date',min:'1900-01-01',max:'9999-12-31'})}${field('dueDate','Hạn trả dự kiến (tùy chọn)',d?.dueDate||'',{type:'date',required:false,min:'1900-01-01',max:'9999-12-31'})}${field('note','Ghi chú',d?.note||'',{required:false,maxlength:500,span:true,helper:'Ví dụ: Ứng tiền mua vé máy bay, chia tiền đặt phòng.'})}</div>${formFooter(d?'Lưu thay đổi':'Lưu khoản vay')}</form>`);
 }
 
 function renderWallets() {
@@ -470,6 +504,86 @@ function postRecurringModal(id) {
 function skipRecurring(id) {
   const r=state.recurring.find(item=>item.id===id);if(!r||!r.active)return;
   confirmModal('Bỏ qua kỳ này?',`<p>Bỏ kỳ <strong>${dateLabel(r.nextDate)}</strong> của <strong>${esc(r.note||category(r.categoryId)?.name)}</strong> và chuyển sang kỳ kế tiếp.</p><p>Không tạo giao dịch và không thay đổi số dư.</p>`,async()=>{try{if(await commit(skipRecurringOccurrence(state,id,r.nextDate))){closeModal(true);toast('Đã bỏ qua một kỳ.');}}catch(error){toast(error.message,true);}},'Bỏ kỳ này');
+}
+
+function exportCsvReport() {
+  try {
+    const rows = currentTransactions();
+    const csv = makeCSV(rows, state);
+    download(csv, `money-management-${ui.allMonths ? 'tat-ca' : ui.month}.csv`, 'text/csv;charset=utf-8');
+    toast(`Đã xuất CSV gồm ${rows.length} giao dịch (UTF-8 BOM, chống công thức độc hại).`);
+  } catch (error) {
+    toast(error.message || 'Không tạo được tệp CSV.', true);
+  }
+}
+
+function renderCsvPreviewMarkup() {
+  const preview = csvImportState?.preview;
+  if (!preview) return '<p class="helper-text">Chọn tệp sao kê <code>.csv</code> từ ngân hàng (Vietcombank, Techcombank, MB, ACB, VPBank, Momo…) hoặc dán nội dung CSV để xem trước trước khi ghi vào sổ.</p>';
+  const skipDup = csvImportState.skipDuplicates;
+  const readyCount = skipDup ? preview.newCount : preview.validCount;
+  const sampleRows = preview.rows.slice(0, 25);
+  return `<div class="csv-preview-box">
+    <div class="summary-strip">
+      <span>Tổng dòng đọc: <strong>${preview.totalRows}</strong></span>
+      <span>Hợp lệ mới: <strong class="positive">${preview.newCount}</strong></span>
+      <span>Trùng lặp: <strong>${preview.duplicateCount}</strong></span>
+      ${preview.errorCount ? `<span>Bỏ qua/lỗi: <strong class="negative">${preview.errorCount}</strong></span>` : ''}
+    </div>
+    ${sampleRows.length ? `<div class="table-wrap csv-preview-wrap"><table class="transaction-table csv-preview-table"><thead><tr><th>Ngày</th><th>Loại</th><th>Mô tả</th><th class="text-right">Số tiền</th><th>Trạng thái</th></tr></thead><tbody>${sampleRows.map(r => `<tr class="${r.duplicate && skipDup ? 'is-dup' : ''}"><td>${dateLabel(r.date)}</td><td>${r.type === 'income' ? 'Thu' : 'Chi'}</td><td class="csv-note-cell">${esc(r.note || '—')}</td><td class="amount ${r.type === 'income' ? 'positive' : ''}">${r.type === 'income' ? '+' : '−'}${money(r.amount)}</td><td><span class="debt-badge ${r.duplicate ? 'is-open' : 'is-done'}">${r.duplicate ? 'Trùng' : 'Mới'}</span></td></tr>`).join('')}</tbody></table></div>${preview.rows.length > sampleRows.length ? `<p class="helper-text">Đang xem trước ${sampleRows.length}/${preview.rows.length} giao dịch hợp lệ.</p>` : ''}` : '<p class="field-error">Không tìm thấy dòng giao dịch hợp lệ nào.</p>'}
+    ${preview.errors.length ? `<p class="helper-text">Dòng bỏ qua đầu tiên: dòng ${preview.errors[0].line} (${esc(preview.errors[0].reason)}).</p>` : ''}
+  </div>
+  <div class="modal-footer"><button type="button" class="btn secondary" data-action="close-modal">Hủy</button><button type="button" class="btn primary" data-action="confirm-csv-import" ${readyCount > 0 ? '' : 'disabled'}>Nhập ${readyCount} giao dịch</button></div>`;
+}
+
+function updateCsvPreview() {
+  if (!csvImportState) return;
+  const area = $('#csv-preview-area'), errEl = $('#csv-import-error');
+  if (errEl) errEl.textContent = '';
+  if (!csvImportState.rawText.trim()) {
+    csvImportState.preview = null;
+    if (area) area.innerHTML = renderCsvPreviewMarkup();
+    return;
+  }
+  try {
+    csvImportState.preview = parseBankStatementCSV(csvImportState.rawText, state, {
+      accountId: csvImportState.accountId,
+      defaultExpenseCategoryId: csvImportState.expenseCategoryId,
+      defaultIncomeCategoryId: csvImportState.incomeCategoryId,
+    });
+    if (area) area.innerHTML = renderCsvPreviewMarkup();
+  } catch (error) {
+    csvImportState.preview = null;
+    if (errEl) errEl.textContent = error.message || 'Không phân tích được tệp CSV.';
+    if (area) area.innerHTML = '';
+  }
+}
+
+function csvImportModal() {
+  const wallets = state.accounts.map(a => [a.id, a.name]);
+  const expCats = getCategories(state).filter(c => c.type === 'expense').map(c => [c.id, c.name]);
+  const incCats = getCategories(state).filter(c => c.type === 'income').map(c => [c.id, c.name]);
+  csvImportState = {
+    rawText: '',
+    accountId: state.accounts.find(a => a.id === 'bank')?.id || state.accounts[0].id,
+    expenseCategoryId: expCats.find(([id]) => id === 'other-expense')?.[0] || expCats[0][0],
+    incomeCategoryId: incCats.find(([id]) => id === 'other-income')?.[0] || incCats[0][0],
+    skipDuplicates: true,
+    preview: null,
+  };
+  openModal('Nhập sao kê CSV', `<div class="csv-import-dialog">
+    <p class="modal-intro">Tự động nhận diện cột Ngày, Mô tả/Diễn giải, Số tiền (hoặc Ghi nợ / Ghi có), hỗ trợ UTF-8 BOM và kiểm tra trùng lặp trước khi lưu.</p>
+    <div class="form-grid">
+      ${selectField('csvAccountId','Ví nhận giao dịch',wallets,csvImportState.accountId)}
+      ${selectField('csvExpenseCategory','Danh mục chi mặc định',expCats,csvImportState.expenseCategoryId)}
+      ${selectField('csvIncomeCategory','Danh mục thu mặc định',incCats,csvImportState.incomeCategoryId)}
+      <div class="form-group"><label for="csv-statement-file">Chọn tệp sao kê (.csv)</label><input id="csv-statement-file" class="form-control" type="file" accept=".csv,text/csv,text/plain"></div>
+      <div class="form-group span-2"><label for="csv-statement-text">Hoặc dán nội dung CSV</label><textarea id="csv-statement-text" class="form-control" rows="4" placeholder="Ngày,Mô tả,Ghi nợ,Ghi có&#10;18/12/2026,Cà phê sáng,45.000,"></textarea></div>
+      <label class="checkbox-label span-2"><input id="csv-skip-dup" type="checkbox" checked><span>Bỏ qua các giao dịch đã có trong sổ (chống trùng lặp)</span></label>
+    </div>
+    <p id="csv-import-error" class="field-error" role="alert"></p>
+    <div id="csv-preview-area">${renderCsvPreviewMarkup()}</div>
+  </div>`);
 }
 
 function exportWorkbook(monthOnly=false) {
@@ -862,6 +976,7 @@ function openModal(title, content) {
 function closeModal(force = false) {
   if (formDirty && !force && !window.confirm('Bỏ các thay đổi chưa lưu?')) return;
   dialogRevision++;
+  csvImportState = null;
   $('#modal-root').innerHTML=''; $('#app').inert=false;document.body.style.overflow=''; modalAction=null;formDirty=false;
   if (pendingStorageRefresh) applyStorageRefresh(true);
   if (firebaseSync?.status().accountMode && firebaseSync.status().incoming && !firebaseSync.status().conflict) void firebaseSync.check();
@@ -985,9 +1100,9 @@ function removeRecord(kind,id) {
     if(state.recurring.some(r=>r.accountId===id)){toast('Ví này đang được dùng trong khoản định kỳ. Hãy đổi ví của lịch trước khi xóa.',true);return;}
   }
   if(kind==='customCategories'&&(state.transactions.some(t=>t.categoryId===id)||state.budgets.some(b=>b.categoryId===id)||state.recurring.some(r=>r.categoryId===id))){toast('Danh mục đang được sử dụng. Hãy chuyển các giao dịch, ngân sách và khoản định kỳ sang danh mục khác trước khi xóa.',true);return;}
-  const names={transactions:'giao dịch',budgets:'ngân sách',goals:'mục tiêu',accounts:'ví',customCategories:'danh mục',recurring:'khoản định kỳ'};
-  const label=record.name||record.note||category(record.categoryId)?.name||names[kind];
-  const supportsUndo=['transactions','budgets','goals'].includes(kind);
+  const names={transactions:'giao dịch',budgets:'ngân sách',goals:'mục tiêu',debts:'khoản vay',accounts:'ví',customCategories:'danh mục',recurring:'khoản định kỳ'};
+  const label=record.name||record.person||record.note||category(record.categoryId)?.name||names[kind];
+  const supportsUndo=['transactions','budgets','goals','debts'].includes(kind);
   confirmModal(`Xóa ${names[kind]}?`,`<p>Bạn muốn xóa <strong>${esc(label)}</strong>?</p><p>${kind==='transactions'?'Số dư ví, ngân sách và báo cáo sẽ được cập nhật ngay.':'Các giao dịch đã ghi vẫn được giữ.'}</p>`,async()=>{
     const before=clone();
     const deletedIndex=before[kind].findIndex(x=>x.id===id);
@@ -1121,6 +1236,20 @@ function handleAction(event) {
     'add-transaction':()=>transactionModal(),'add-transfer':()=>transactionModal(undefined,'transfer'),'edit-transaction':()=>transactionModal(id),'delete-transaction':()=>removeRecord('transactions',id),
     'add-budget':()=>budgetModal(),'edit-budget':()=>budgetModal(id),'delete-budget':()=>removeRecord('budgets',id),
     'add-goal':()=>goalModal(),'edit-goal':()=>goalModal(id),'delete-goal':()=>removeRecord('goals',id),'contribute-goal':()=>contributeModal(id),
+    'add-debt':()=>debtModal(),'edit-debt':()=>debtModal(id),'delete-debt':()=>removeRecord('debts',id),
+    'toggle-debt-settled':async()=>{try{const next=toggleDebtSettled(state,id);const updated=next.debts.find(d=>d.id===id);if(await commit(next,{reason:updated?.status==='settled'?'Tất toán khoản vay':'Mở lại khoản vay'})){toast(updated?.status==='settled'?'Đã đánh dấu tất toán khoản vay.':'Đã chuyển lại sang trạng thái Chưa trả.');}}catch(error){toast(error.message,true);}},
+    'import-csv':csvImportModal,'export-csv':exportCsvReport,
+    'confirm-csv-import':async()=>{
+      if(!csvImportState?.preview)return;
+      try{
+        const {state:next,importedCount,skippedDuplicates}=applyImportedTransactions(state,csvImportState.preview.rows,{skipDuplicates:csvImportState.skipDuplicates});
+        if(!importedCount){toast('Không có giao dịch mới nào để nhập.',true);return;}
+        if(await commit(next,{reason:`Nhập ${importedCount} giao dịch từ CSV`})){
+          csvImportState=null;closeModal(true);ui.customRange=false;ui.allMonths=true;ui.page=1;render();
+          toast(`Đã nhập ${importedCount} giao dịch${skippedDuplicates?` (bỏ qua ${skippedDuplicates} dòng trùng)`:''}.`);
+        }
+      }catch(error){toast(error.message||'Không thể nhập giao dịch CSV.',true);}
+    },
     'add-wallet':()=>walletModal(),'edit-wallet':()=>walletModal(id),'delete-wallet':()=>removeRecord('accounts',id),
     'add-category':()=>categoryModal(),'edit-category':()=>categoryModal(id),'delete-category':()=>removeRecord('customCategories',id),
     'add-recurring':()=>recurringModal(),'edit-recurring':()=>recurringModal(id),'delete-recurring':()=>removeRecord('recurring',id),'post-recurring':()=>postRecurringModal(id),'skip-recurring':()=>skipRecurring(id),
@@ -1171,6 +1300,7 @@ document.addEventListener('input',event=>{
   if(event.target.matches('[data-money-input]')&&!event.isComposing)validateMoneyInput(event.target);
   if(event.target.id==='quick-entry-input'&&!event.isComposing)applyQuickEntry(event.target.value);
   if(event.target.id==='transaction-search'&&!event.isComposing){ui.query=event.target.value;ui.page=1;renderTransactionResults();}
+  if(event.target.id==='csv-statement-text'&&csvImportState){csvImportState.rawText=event.target.value;formDirty=Boolean(csvImportState.rawText.trim());updateCsvPreview();}
 });
 document.addEventListener('compositionend',event=>{
   if(event.target.matches('[data-money-input]'))validateMoneyInput(event.target);
@@ -1194,14 +1324,31 @@ document.addEventListener('change',event=>{
   else if(el.id==='field-accountId' && $('#transaction-form')?.elements.type.value==='transfer'){const form=$('#transaction-form');$('#transaction-routing').innerHTML=transactionRouting('transfer',Object.fromEntries(new FormData(form)));}
   else if(el.id==='field-reimbursable'){const wrap=$('#reimbursed-toggle-wrap'),done=$('#field-reimbursed');if(wrap)wrap.hidden=!el.checked;if(done&&!el.checked)done.checked=false;}
   else if(el.id==='import-file'){const file=el.files?.[0];el.value='';readImport(file);}
+  else if(el.id==='csv-statement-file'&&csvImportState){
+    const file=el.files?.[0];el.value='';
+    if(file){
+      if(file.size>10*1024*1024){toast('Tệp CSV lớn hơn 10 MB.',true);return;}
+      const expectedRev=dialogRevision;
+      file.text().then(text=>{
+        if(!csvImportState||dialogRevision!==expectedRev)return;
+        csvImportState.rawText=text;
+        const ta=$('#csv-statement-text');if(ta)ta.value=text.slice(0,50000);
+        formDirty=true;updateCsvPreview();
+      }).catch(()=>toast('Không đọc được tệp CSV.',true));
+    }
+  }
+  else if(el.id==='field-csvAccountId'&&csvImportState){csvImportState.accountId=el.value;updateCsvPreview();}
+  else if(el.id==='field-csvExpenseCategory'&&csvImportState){csvImportState.expenseCategoryId=el.value;updateCsvPreview();}
+  else if(el.id==='field-csvIncomeCategory'&&csvImportState){csvImportState.incomeCategoryId=el.value;updateCsvPreview();}
+  else if(el.id==='csv-skip-dup'&&csvImportState){csvImportState.skipDuplicates=el.checked;updateCsvPreview();}
 });
 document.addEventListener('submit',async event=>{
-  const form=event.target;if(!['transaction-form','budget-form','goal-form','wallet-form','contribute-form','profile-form','category-form','recurring-form','recurring-post-form'].includes(form.id))return;
+  const form=event.target;if(!['transaction-form','budget-form','goal-form','debt-form','wallet-form','contribute-form','profile-form','category-form','recurring-form','recurring-post-form'].includes(form.id))return;
   event.preventDefault();form.querySelectorAll('[data-money-input]').forEach(validateMoneyInput);if(!form.reportValidity())return;
   const data=Object.fromEntries(new FormData(form)),id=form.dataset.id;let next=clone(),message='Đã lưu thay đổi.';
   const readAmount=name=>parseVndAmount(data[name],{min:Number(form.elements[name].dataset.min),max:Number(form.elements[name].dataset.max)});
   try {
-    const editCollection={'transaction-form':'transactions','budget-form':'budgets','goal-form':'goals','wallet-form':'accounts','category-form':'customCategories','recurring-form':'recurring'}[form.id];
+    const editCollection={'transaction-form':'transactions','budget-form':'budgets','goal-form':'goals','debt-form':'debts','wallet-form':'accounts','category-form':'customCategories','recurring-form':'recurring'}[form.id];
     if(id&&editCollection&&!next[editCollection].some(record=>record.id===id)) throw new Error('Mục này đã bị xóa ở tab khác. Hãy đóng biểu mẫu và tải lại danh sách.');
     if(form.id==='profile-form') {next.profile.name=data.name.trim();}
     if(form.id==='category-form') {
@@ -1240,6 +1387,15 @@ document.addEventListener('submit',async event=>{
       const record={id:id||uid(),name:data.name.trim(),target:readAmount('target'),saved:readAmount('saved'),deadline:data.deadline,icon:data.icon,color:data.color};
       if(id)next.goals=next.goals.map(g=>g.id===id?record:g);else next.goals.push(record);
       message=id?'Đã cập nhật mục tiêu.':'Đã tạo mục tiêu.';
+    }
+    if(form.id==='debt-form') {
+      const existing=(state.debts||[]).find(d=>d.id===id);
+      const status=data.status==='settled'?'settled':'open';
+      const settledAt=status==='settled'?(existing?.settledAt||localDate()):'';
+      const record={id:id||uid(),direction:data.direction==='borrow'?'borrow':'lend',person:data.person.trim(),amount:readAmount('amount'),date:data.date,dueDate:data.dueDate||'',note:(data.note||'').trim(),status,settledAt};
+      next.debts=Array.isArray(next.debts)?next.debts:[];
+      if(id)next.debts=next.debts.map(d=>d.id===id?record:d);else next.debts.push(record);
+      message=id?'Đã cập nhật khoản vay / cho vay.':'Đã thêm khoản vay / cho vay.';
     }
     if(form.id==='wallet-form') {
       const record={id:id||uid(),name:data.name.trim(),initialBalance:readAmount('initialBalance'),icon:data.icon,color:data.color};
