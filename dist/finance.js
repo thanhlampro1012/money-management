@@ -789,7 +789,7 @@ function parseCsvRows(text, delimiter) {
       }
       continue;
     }
-    if (ch === '"') { inQuotes = true; continue; }
+    if (ch === '"' && cell.length === 0) { inQuotes = true; continue; }
     if (ch === delimiter) { row.push(cell); cell = ''; continue; }
     if (ch === '\r' || ch === '\n') {
       if (ch === '\r' && text[i + 1] === '\n') i++;
@@ -808,12 +808,12 @@ function parseCsvRows(text, delimiter) {
 function parseStatementDate(raw) {
   const cleaned = String(raw ?? '').trim().replace(/^'+/, '');
   if (!cleaned) return null;
-  const iso = cleaned.match(/\b((?:19|20)\d{2})[-/.](\d{1,2})[-/.](\d{1,2})\b/);
+  const iso = cleaned.match(/(?:^|\D)((?:19|20)\d{2})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)/);
   if (iso) {
     const d = `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
     return isValidDate(d) ? d : null;
   }
-  const vn = cleaned.match(/\b(\d{1,2})[/.-](\d{1,2})[/.-]((?:19|20)\d{2})\b/);
+  const vn = cleaned.match(/(?:^|\D)(\d{1,2})[/.-](\d{1,2})[/.-]((?:19|20)\d{2})(?!\d)/);
   if (vn) {
     const d = `${vn[3]}-${vn[2].padStart(2, '0')}-${vn[1].padStart(2, '0')}`;
     return isValidDate(d) ? d : null;
@@ -826,6 +826,8 @@ function parseStatementAmount(raw) {
   if (!text || text === '-' || text === '--' || text === '—') return null;
   let negative = false;
   if (/^\(.*\)$/.test(text)) { negative = true; text = text.slice(1, -1).trim(); }
+  if (text.startsWith('+')) text = text.slice(1).trim();
+  else if (text.startsWith('-') || text.startsWith('−')) { negative = true; text = text.slice(1).trim(); }
   text = text.replace(/^(?:VND|VNĐ|₫|đ)\s*/i, '').replace(/\s*(?:VND|VNĐ|₫|đ)$/i, '').replace(/[\s\u00a0]/g, '');
   if (text.startsWith('+')) text = text.slice(1);
   else if (text.startsWith('-') || text.startsWith('−')) { negative = true; text = text.slice(1); }
@@ -864,7 +866,12 @@ function detectStatementColumns(headerCells) {
   const dateIdx = findIdx([/^(ngay|date|thoi gian|time|posting date|value date|transaction date|ngay gd|ngay giao dich|ngay hach toan|ngay chung tu)\b/, /\b(ngay gd|ngay giao dich|transaction date|posting date)\b/]);
   const debitIdx = findIdx([/\b(ghi no|so tien ghi no|tien ra|rut ra|debit|withdrawal|chi tieu|phat sinh no)\b/, /^no$/], [dateIdx]);
   const creditIdx = findIdx([/\b(ghi co|so tien ghi co|tien vao|gui vao|credit|deposit|thu nhap|phat sinh co)\b/, /^co$/], [dateIdx, debitIdx]);
-  const amountIdx = findIdx([/\b(so tien|amount|gia tri|phat sinh|value|so tien vnd|so tien \(vnd\))\b/], [dateIdx, debitIdx, creditIdx]);
+  const isDateLike = (h) => /\b(ngay|date|time|thoi gian)\b/.test(h);
+  const amountIdx = norm.findIndex((h, idx) =>
+    ![dateIdx, debitIdx, creditIdx].includes(idx) &&
+    !isDateLike(h) &&
+    /\b(so tien|amount|gia tri|phat sinh|value|so tien vnd|so tien \(vnd\))\b/.test(h)
+  );
   const typeIdx = findIdx([/^(loai|loai giao dich|type|dr\/cr|d\/c|debit\/credit|chieu giao dich)$/], [dateIdx, debitIdx, creditIdx, amountIdx]);
   const descIdx = findIdx([/\b(mo ta|noi dung|dien giai|ghi chu|description|details|remark|narrative|memo|content|dien giai giao dich)\b/], [dateIdx, debitIdx, creditIdx, amountIdx, typeIdx]);
   const categoryIdx = findIdx([/^(danh muc|category|nhom)$/], [dateIdx, debitIdx, creditIdx, amountIdx, typeIdx, descIdx]);
